@@ -1,0 +1,697 @@
+/* MiniCC direct i386 code generator - wide `_BitInt(N)` values (Milestone M10c).
+ *
+ * 100% original MIT code.  Widths above 64 bits are address-valued exactly
+ * like aggregates: evaluating an expression leaves the address of a stack
+ * temporary in EAX, arguments are copied onto the cdecl stack, and returns
+ * use the hidden sret pointer at [ebp+8].  All arithmetic is delegated to the
+ * MIT runtime helpers exported by c/minicc/rt/rt_bitint.c.
+ */
+#include "minicc.h"
+#include "codegen_x86.h"
+#include "codegen_internal.h"
+
+/* ------------------------------------------------------------------ */
+/* Small encoders (the shared ones live in codegen_x86.c)              */
+/* ------------------------------------------------------------------ */
+
+static void b_push_imm(CgGen *g, unsigned int v)
+{
+    emit8(g, 0x68);
+    emit32(g, v);
+}
+
+static void b_add_esp(CgGen *g, int n)
+{
+    emit8(g, 0x81);
+    emit8(g, 0xC4);
+    emit32(g, (unsigned int)n);
+}
+
+static void b_sub_esp(CgGen *g, int n)
+{
+    emit8(g, 0x81);
+    emit8(g, 0xEC);
+    emit32(g, (unsigned int)n);
+}
+
+/* mov dword [ebp+disp32], imm32 */
+static void b_mov_ebp_imm(CgGen *g, int disp, unsigned int v)
+{
+    emit8(g, 0xC7);
+    emit8(g, 0x85);
+    emit32(g, (unsigned int)disp);
+    emit32(g, v);
+}
+
+/* mov edx, [eax+disp32] */
+static void b_load_edx(CgGen *g, int disp)
+{
+    emit8(g, 0x8B);
+    emit8(g, 0x90);
+    emit32(g, (unsigned int)disp);
+}
+
+/* mov [ecx+disp32], edx */
+static void b_store_edx_ecx(CgGen *g, int disp)
+{
+    emit8(g, 0x89);
+    emit8(g, 0x91);
+    emit32(g, (unsigned int)disp);
+}
+
+/* mov [ebp+disp32], edx */
+static void b_store_edx_ebp(CgGen *g, int disp)
+{
+    emit8(g, 0x89);
+    emit8(g, 0x95);
+    emit32(g, (unsigned int)disp);
+}
+
+/* push dword [esp+disp8] */
+static void b_push_esp(CgGen *g, int disp)
+{
+    emit8(g, 0xFF);
+    emit8(g, 0x74);
+    emit8(g, 0x24);
+    emit8(g, (unsigned int)disp);
+}
+
+static void b_push_ecx(CgGen *g)
+{
+    emit8(g, 0x51);
+}
+
+static void b_push_frame(CgGen *g, int off)
+{
+    emit_lea_eax_ebp(g, off);
+    emit_push_eax(g);
+}
+
+static void b_call_rt(CgGen *g, const char *name, Node *n)
+{
+    if (!g->out->obj_mode && !rt_find_export(name)) {
+        cg_err(g, n, "missing _BitInt runtime helper '%s'", name);
+        return;
+    }
+    cg_emit_call_name(g, name, n);
+}
+
+static int bi_words(Type *t)
+{
+    int n;
+    if (!t)
+        return 1;
+    n = (t->size + 3) / 4;
+    if (n < 1)
+        n = 1;
+    if (n > CC_BITINT_MAXWORDS)
+        n = CC_BITINT_MAXWORDS;
+    return n;
+}
+
+static int bi_same_type(Type *a, Type *b)
+{
+    if (!a || !b || a->kind != TY_BITINT || b->kind != TY_BITINT)
+        return 0;
+    return a->bitint_width == b->bitint_width &&
+           (a->is_unsigned ? 1 : 0) == (b->is_unsigned ? 1 : 0);
+}
+
+/* Copy `nw` words from [eax] to [ecx]. */
+static void b_copy_words(CgGen *g, int nw)
+{
+    int i;
+    for (i = 0; i < nw; i++) {
+        b_load_edx(g, i * 4);
+        b_store_edx_ecx(g, i * 4);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Conversions                                                         */
+/* ------------------------------------------------------------------ */
+
+/* Convert a wide expression to a narrow scalar result in EAX/EDX. */
+void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
+{
+    if (!target)
+        return;
+    if (!n || !n->type || !cc_bitint_wide(n->type)) {
+        cg_gen_expr(g, n);
+        cg_convert_to(g, target, n ? n->type : NULL);
+        return;
+    }
+    if (target->kind == TY_BOOL) {
+        cg_bi_gen_expr(g, n);           /* address in EAX */
+        b_push_imm(g, n->type->bitint_width);
+        emit_push_eax(g);
+        b_call_rt(g, "__bi_is_zero", n);
+        b_add_esp(g, 8);
+        emit8(g, 0x85);
+        emit8(g, 0xC0);                 /* test eax, eax */
+        emit8(g, 0x0F);
+        emit8(g, 0x94);
+        emit8(g, 0xC0);                 /* sete al (is_zero == 0) */
+        emit8(g, 0x0F);
+        emit8(g, 0xB6);
+        emit8(g, 0xC0);                 /* movzx eax, al */
+        return;
+    }
+    cg_bi_gen_expr(g, n);               /* address in EAX */
+    emit8(g, 0x89);
+    emit8(g, 0xC1);                     /* mov ecx, eax */
+    emit8(g, 0x8B);
+    emit8(g, 0x01);                     /* mov eax, [ecx] */
+    emit8(g, 0x8B);
+    emit8(g, 0x51);
+    emit8(g, 0x04);                     /* mov edx, [ecx+4] */
+    cg_convert_to(g, target, g->cc->ty_llong);
+}
+
+/* Store `n` converted to `target` through the destination pointer on the
+ * stack.  Leaves the destination address in EAX. */
+void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
+{
+    if (!target)
+        return;
+
+    if (target->kind == TY_BITINT && target->bitint_width > 64) {
+        if (n && n->type && bi_same_type(n->type, target)) {
+            cg_bi_gen_expr(g, n);       /* source address in EAX */
+            emit8(g, 0x8B);
+            emit8(g, 0x0C);
+            emit8(g, 0x24);             /* mov ecx, [esp] (destination) */
+            b_copy_words(g, bi_words(target));
+            emit8(g, 0x8B);
+            emit8(g, 0x04);
+            emit8(g, 0x24);             /* mov eax, [esp] */
+            return;
+        }
+        if (n && n->type && cc_bitint_wide(n->type)) {
+            cg_bi_gen_expr(g, n);       /* source address in EAX */
+            /* __bi_from_bi(d, dbits, duns, s, sbits, suns) */
+            b_push_imm(g, n->type->is_unsigned ? 1 : 0);
+            b_push_imm(g, n->type->bitint_width);
+            emit_push_eax(g);
+            b_push_imm(g, target->is_unsigned ? 1 : 0);
+            b_push_imm(g, target->bitint_width);
+            b_push_esp(g, 20);
+            b_call_rt(g, "__bi_from_bi", n);
+            b_add_esp(g, 24);
+            emit8(g, 0x8B);
+            emit8(g, 0x04);
+            emit8(g, 0x24);             /* mov eax, [esp] */
+            return;
+        }
+        /* Narrow source: materialize it in EDX:EAX first. */
+        cg_i64_eval_any(g, n);
+        b_push_imm(g, n && n->type ? (n->type->is_unsigned ? 1 : 0) : 0);
+        emit8(g, 0x52);                 /* push edx (high) */
+        emit8(g, 0x50);                 /* push eax (low) */
+        b_push_imm(g, target->is_unsigned ? 1 : 0);
+        b_push_imm(g, target->bitint_width);
+        b_push_esp(g, 20);
+        b_call_rt(g, "__bi_from_i64", n);
+        b_add_esp(g, 24);
+        emit8(g, 0x8B);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                 /* mov eax, [esp] */
+        return;
+    }
+
+    if (target->kind == TY_BOOL) {
+        if (n && n->type && cc_bitint_wide(n->type)) {
+            cg_bi_to_scalar(g, n, target);
+        } else {
+            cg_gen_expr(g, n);
+            cg_convert_to(g, target, n ? n->type : NULL);
+        }
+        emit8(g, 0x8B);
+        emit8(g, 0x0C);
+        emit8(g, 0x24);                 /* mov ecx, [esp] */
+        cg_store_ecx(g, target);
+        emit8(g, 0x8B);
+        emit8(g, 0x04);
+        emit8(g, 0x24);
+        return;
+    }
+
+    if (n && n->type && cc_bitint_wide(n->type)) {
+        cg_bi_to_scalar(g, n, target);
+    } else {
+        cg_gen_expr(g, n);
+        cg_convert_to(g, target, n ? n->type : NULL);
+    }
+    emit8(g, 0x8B);
+    emit8(g, 0x0C);
+    emit8(g, 0x24);                     /* mov ecx, [esp] */
+    cg_store_ecx(g, target);
+    emit8(g, 0x8B);
+    emit8(g, 0x04);
+    emit8(g, 0x24);                     /* mov eax, [esp] */
+}
+
+void cg_bi_gen_cast(CgGen *g, Node *n)
+{
+    Type *t;
+
+    if (!n)
+        return;
+    t = n->cast_ty ? n->cast_ty : n->type;
+    if (!t) {
+        emit_xor_eax_eax(g);
+        return;
+    }
+    if (cc_bitint_wide(t)) {
+        if (n->bi_off == 0) {
+            cg_err(g, n, "internal error: wide cast without a temporary");
+            emit_xor_eax_eax(g);
+            return;
+        }
+        b_push_frame(g, n->bi_off);
+        cg_bi_eval_to_ptr(g, n->lhs, t);
+        b_add_esp(g, 4);
+        return;
+    }
+    cg_bi_to_scalar(g, n->lhs, t);
+}
+
+/* ------------------------------------------------------------------ */
+/* Arguments                                                           */
+/* ------------------------------------------------------------------ */
+
+void cg_bi_push_arg(CgGen *g, Node *arg, Type *ty)
+{
+    int padded = cc_align_up(ty ? ty->size : 0, 4);
+
+    if (padded <= 0)
+        padded = 4;
+    b_sub_esp(g, padded);
+    emit8(g, 0x89);
+    emit8(g, 0xE0);                     /* mov eax, esp */
+    emit_push_eax(g);
+    cg_bi_eval_to_ptr(g, arg, ty);
+    b_add_esp(g, 4);
+}
+
+/* ------------------------------------------------------------------ */
+/* Truthiness and comparisons                                          */
+/* ------------------------------------------------------------------ */
+
+void cg_bi_test_truth(CgGen *g, Type *t)
+{
+    b_push_imm(g, t ? t->bitint_width : 64);
+    emit_push_eax(g);                   /* value address */
+    b_call_rt(g, "__bi_is_zero", NULL);
+    b_add_esp(g, 8);
+    emit8(g, 0x83);
+    emit8(g, 0xF0);
+    emit8(g, 0x01);                     /* xor eax, 1 */
+    emit8(g, 0x85);
+    emit8(g, 0xC0);                     /* test eax, eax */
+}
+
+void cg_bi_gen_compare(CgGen *g, Node *n)
+{
+    Type *ot;
+    int uns;
+    int true_lab;
+    int end_lab;
+
+    if (!n || !n->lhs || !n->rhs)
+        return;
+    ot = n->lhs->type;
+    uns = (ot && ot->is_unsigned) ? 1 : 0;
+    cg_bi_gen_expr(g, n->lhs);
+    emit_push_eax(g);
+    cg_bi_gen_expr(g, n->rhs);          /* b in EAX */
+    emit8(g, 0x89);
+    emit8(g, 0xC1);                     /* mov ecx, eax */
+    emit_pop_eax(g);                    /* a in EAX */
+    b_push_imm(g, uns);
+    b_push_imm(g, ot ? ot->bitint_width : 64);
+    b_push_ecx(g);
+    emit_push_eax(g);
+    b_call_rt(g, "__bi_cmp", n);
+    b_add_esp(g, 16);
+    emit8(g, 0x85);
+    emit8(g, 0xC0);                     /* test eax, eax */
+
+    true_lab = cg_new_label(g);
+    end_lab = cg_new_label(g);
+    switch (n->op) {
+    case OP_EQ:
+        emit_jcc_label(g, 0x4, true_lab);       /* je */
+        break;
+    case OP_NE:
+        emit_jcc_label(g, 0x5, true_lab);       /* jne */
+        break;
+    case OP_LT:
+        emit_jcc_label(g, 0xC, true_lab);       /* jl */
+        break;
+    case OP_LE:
+        emit_jcc_label(g, 0xE, true_lab);       /* jle */
+        break;
+    case OP_GT:
+        emit_jcc_label(g, 0xF, true_lab);       /* jg */
+        break;
+    default:
+        emit_jcc_label(g, 0xD, true_lab);       /* jge */
+        break;
+    }
+    emit_xor_eax_eax(g);
+    emit_jmp_label(g, end_lab);
+    cg_place_label(g, true_lab);
+    emit_mov_eax_imm(g, 1);
+    cg_place_label(g, end_lab);
+}
+
+/* ------------------------------------------------------------------ */
+/* Assignment, compound assignment and ++/--                            */
+/* ------------------------------------------------------------------ */
+
+static void bi_one_temp(CgGen *g, int off, int nw)
+{
+    int i;
+    for (i = 0; i < nw; i++)
+        b_mov_ebp_imm(g, off + i * 4, i == 0 ? 1u : 0u);
+}
+
+static void bi_gen_assign(CgGen *g, Node *n)
+{
+    Type *lt = n->lhs->type;
+
+    if (n->op == OP_ASSIGN) {
+        cg_gen_addr(g, n->lhs);
+        emit_push_eax(g);
+        cg_bi_eval_to_ptr(g, n->rhs, lt);
+        b_add_esp(g, 4);
+        return;
+    }
+
+    if (n->op == OP_SHL_ASSIGN || n->op == OP_SHR_ASSIGN) {
+        cg_gen_expr(g, n->rhs);
+        if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+            emit8(g, 0x8B);
+            emit8(g, 0x00);             /* mov eax, [eax] */
+        }
+        emit_push_eax(g);               /* count */
+        cg_gen_addr(g, n->lhs);         /* EAX = address */
+        b_push_imm(g, lt->is_unsigned ? 1 : 0);
+        b_push_imm(g, lt->bitint_width);
+        b_push_esp(g, 8);               /* shift count */
+        emit_push_eax(g);               /* a */
+        emit_push_eax(g);               /* d */
+        b_call_rt(g, n->op == OP_SHL_ASSIGN ? "__bi_shl" : "__bi_shr", n);
+        b_add_esp(g, 20);
+        b_add_esp(g, 4);
+        cg_gen_addr(g, n->lhs);
+        return;
+    }
+
+    /* Convert the right operand into bi_tmp1. */
+    b_push_frame(g, n->bi_tmp1);
+    cg_bi_eval_to_ptr(g, n->rhs, lt);
+    b_add_esp(g, 4);
+    cg_gen_addr(g, n->lhs);             /* EAX = lhs address */
+    emit8(g, 0x89);
+    emit8(g, 0xC1);                     /* mov ecx, eax (lhs/destination) */
+
+    if (n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) {
+        b_push_imm(g, lt->is_unsigned ? 1 : 0);
+        b_push_imm(g, lt->bitint_width);
+        b_push_frame(g, n->bi_tmp1);    /* b */
+        b_push_ecx(g);                  /* a = lhs */
+        if (n->op == OP_DIV_ASSIGN) {
+            emit8(g, 0x6A);
+            emit8(g, 0x00);             /* push 0 (remainder) */
+            b_push_ecx(g);              /* q = lhs */
+        } else {
+            b_push_ecx(g);              /* r = lhs */
+            emit8(g, 0x6A);
+            emit8(g, 0x00);             /* push 0 (quotient) */
+        }
+        b_call_rt(g, "__bi_divmod", n);
+        b_add_esp(g, 24);
+        cg_gen_addr(g, n->lhs);
+        return;
+    }
+
+    {
+        const char *name;
+        switch (n->op) {
+        case OP_ADD_ASSIGN: name = "__bi_add"; break;
+        case OP_SUB_ASSIGN: name = "__bi_sub"; break;
+        case OP_MUL_ASSIGN: name = "__bi_mul"; break;
+        case OP_AND_ASSIGN: name = "__bi_and"; break;
+        case OP_OR_ASSIGN:  name = "__bi_or";  break;
+        case OP_XOR_ASSIGN: name = "__bi_xor"; break;
+        default:
+            cg_err(g, n, "unsupported _BitInt compound assignment");
+            return;
+        }
+        b_push_imm(g, lt->is_unsigned ? 1 : 0);
+        b_push_imm(g, lt->bitint_width);
+        b_push_frame(g, n->bi_tmp1);
+        b_push_ecx(g);                  /* a */
+        b_push_ecx(g);                  /* d */
+        b_call_rt(g, name, n);
+        b_add_esp(g, 20);
+    }
+    cg_gen_addr(g, n->lhs);
+}
+
+static void bi_gen_incdec(CgGen *g, Node *n)
+{
+    Type *t = n->lhs->type;
+    int nw = bi_words(t);
+    int post = (n->op == OP_POST_INC || n->op == OP_POST_DEC);
+    int dec = (n->op == OP_PRE_DEC || n->op == OP_POST_DEC);
+
+    bi_one_temp(g, n->bi_tmp1, nw);
+    cg_gen_addr(g, n->lhs);
+    emit8(g, 0x89);
+    emit8(g, 0xC1);                     /* mov ecx, eax (lhs) */
+    if (post) {
+        int i;
+        for (i = 0; i < nw; i++) {
+            b_load_edx(g, i * 4);
+            b_store_edx_ebp(g, n->bi_off + i * 4);
+        }
+    }
+    b_push_imm(g, t->is_unsigned ? 1 : 0);
+    b_push_imm(g, t->bitint_width);
+    b_push_frame(g, n->bi_tmp1);
+    b_push_ecx(g);
+    b_push_ecx(g);
+    b_call_rt(g, dec ? "__bi_sub" : "__bi_add", n);
+    b_add_esp(g, 20);
+
+    if (post)
+        emit_lea_eax_ebp(g, n->bi_off);
+    else
+        cg_gen_addr(g, n->lhs);
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressions                                                         */
+/* ------------------------------------------------------------------ */
+
+static void bi_gen_bin(CgGen *g, Node *n)
+{
+    Type *t = n->type;
+
+    if (n->op == OP_SHL || n->op == OP_SHR) {
+        b_push_frame(g, n->bi_tmp1);
+        cg_bi_eval_to_ptr(g, n->lhs, t);
+        b_add_esp(g, 4);
+        cg_gen_expr(g, n->rhs);
+        if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+            emit8(g, 0x8B);
+            emit8(g, 0x00);             /* mov eax, [eax] */
+        }
+        emit_push_eax(g);               /* count */
+        b_push_imm(g, t->is_unsigned ? 1 : 0);
+        b_push_imm(g, t->bitint_width);
+        b_push_esp(g, 8);
+        b_push_frame(g, n->bi_tmp1);
+        b_push_frame(g, n->bi_off);
+        b_call_rt(g, n->op == OP_SHL ? "__bi_shl" : "__bi_shr", n);
+        b_add_esp(g, 20);
+        b_add_esp(g, 4);
+        emit_lea_eax_ebp(g, n->bi_off);
+        return;
+    }
+
+    b_push_frame(g, n->bi_tmp1);
+    cg_bi_eval_to_ptr(g, n->lhs, t);
+    b_add_esp(g, 4);
+    b_push_frame(g, n->bi_tmp2);
+    cg_bi_eval_to_ptr(g, n->rhs, t);
+    b_add_esp(g, 4);
+
+    if (n->op == OP_DIV || n->op == OP_MOD) {
+        b_push_imm(g, t->is_unsigned ? 1 : 0);
+        b_push_imm(g, t->bitint_width);
+        b_push_frame(g, n->bi_tmp2);
+        b_push_frame(g, n->bi_tmp1);
+        if (n->op == OP_DIV) {
+            emit8(g, 0x6A);
+            emit8(g, 0x00);             /* remainder = NULL */
+            b_push_frame(g, n->bi_off);
+        } else {
+            b_push_frame(g, n->bi_off); /* remainder */
+            emit8(g, 0x6A);
+            emit8(g, 0x00);             /* quotient = NULL */
+        }
+        b_call_rt(g, "__bi_divmod", n);
+        b_add_esp(g, 24);
+        emit_lea_eax_ebp(g, n->bi_off);
+        return;
+    }
+
+    {
+        const char *name;
+        switch (n->op) {
+        case OP_ADD: name = "__bi_add"; break;
+        case OP_SUB: name = "__bi_sub"; break;
+        case OP_MUL: name = "__bi_mul"; break;
+        case OP_AND: name = "__bi_and"; break;
+        case OP_OR:  name = "__bi_or";  break;
+        case OP_XOR: name = "__bi_xor"; break;
+        default:
+            cg_err(g, n, "unsupported wide _BitInt binary operator");
+            emit_xor_eax_eax(g);
+            return;
+        }
+        b_push_imm(g, t->is_unsigned ? 1 : 0);
+        b_push_imm(g, t->bitint_width);
+        b_push_frame(g, n->bi_tmp2);
+        b_push_frame(g, n->bi_tmp1);
+        b_push_frame(g, n->bi_off);
+        b_call_rt(g, name, n);
+        b_add_esp(g, 20);
+    }
+    emit_lea_eax_ebp(g, n->bi_off);
+}
+
+void cg_bi_gen_expr(CgGen *g, Node *n)
+{
+    if (!n) {
+        cg_err(g, NULL, "internal error: empty wide _BitInt expression");
+        emit_xor_eax_eax(g);
+        return;
+    }
+    switch (n->kind) {
+    case ND_VAR:
+    case ND_MEMBER:
+    case ND_INDEX:
+    case ND_COMPOUND:
+        cg_gen_addr(g, n);
+        return;
+    case ND_UN:
+        if (n->op == OP_DEREF) {
+            cg_gen_addr(g, n);
+            return;
+        }
+        break;
+    default:
+        break;
+    }
+    switch (n->kind) {
+    case ND_NUM: {
+        int nw = bi_words(n->type);
+        int i;
+        for (i = 0; i < nw; i++) {
+            unsigned int v = 0;
+            if (n->is_big_lit) {
+                v = n->big_words[i];
+            } else if (i == 0) {
+                v = (unsigned int)(n->uval ? n->uval : (uint64_t)n->ival);
+            } else if (i == 1) {
+                v = (unsigned int)((n->uval ? n->uval :
+                                    (uint64_t)n->ival) >> 32);
+            }
+            b_mov_ebp_imm(g, n->bi_off + i * 4, v);
+        }
+        emit_lea_eax_ebp(g, n->bi_off);
+        return;
+    }
+    case ND_UN: {
+        Type *t = n->type;
+        const char *name;
+        if (n->op == OP_POS) {
+            cg_bi_gen_expr(g, n->lhs);
+            return;
+        }
+        if (n->op == OP_PRE_INC || n->op == OP_PRE_DEC ||
+            n->op == OP_POST_INC || n->op == OP_POST_DEC) {
+            bi_gen_incdec(g, n);
+            return;
+        }
+        if (n->op == OP_NEG)
+            name = "__bi_neg";
+        else if (n->op == OP_BITNOT)
+            name = "__bi_not";
+        else {
+            cg_err(g, n, "unsupported wide _BitInt unary operator");
+            emit_xor_eax_eax(g);
+            return;
+        }
+        b_push_frame(g, n->bi_tmp1);
+        cg_bi_eval_to_ptr(g, n->lhs, t);
+        b_add_esp(g, 4);
+        b_push_imm(g, t->is_unsigned ? 1 : 0);
+        b_push_imm(g, t->bitint_width);
+        b_push_frame(g, n->bi_tmp1);
+        b_push_frame(g, n->bi_off);
+        b_call_rt(g, name, n);
+        b_add_esp(g, 16);
+        emit_lea_eax_ebp(g, n->bi_off);
+        return;
+    }
+    case ND_BIN:
+        if (n->op == OP_EQ || n->op == OP_NE || n->op == OP_LT ||
+            n->op == OP_LE || n->op == OP_GT || n->op == OP_GE) {
+            cg_bi_gen_compare(g, n);
+            return;
+        }
+        bi_gen_bin(g, n);
+        return;
+    case ND_ASSIGN:
+        bi_gen_assign(g, n);
+        return;
+    case ND_COND: {
+        int else_lab = cg_new_label(g);
+        int end_lab = cg_new_label(g);
+        cg_gen_expr(g, n->cond);
+        cg_test_truth(g, n->cond ? n->cond->type : NULL);
+        emit_jcc_label(g, 0x4, else_lab);
+        b_push_frame(g, n->bi_off);
+        cg_bi_eval_to_ptr(g, n->then, n->type);
+        b_add_esp(g, 4);
+        emit_jmp_label(g, end_lab);
+        cg_place_label(g, else_lab);
+        b_push_frame(g, n->bi_off);
+        cg_bi_eval_to_ptr(g, n->els, n->type);
+        b_add_esp(g, 4);
+        cg_place_label(g, end_lab);
+        emit_lea_eax_ebp(g, n->bi_off);
+        return;
+    }
+    case ND_COMMA:
+        cg_gen_expr(g, n->lhs);
+        cg_bi_gen_expr(g, n->rhs);
+        return;
+    case ND_CALL:
+        cg_gen_call(g, n);
+        return;
+    case ND_CAST:
+        cg_bi_gen_cast(g, n);
+        return;
+    default:
+        cg_err(g, n, "unsupported wide _BitInt expression node");
+        emit_xor_eax_eax(g);
+        return;
+    }
+}

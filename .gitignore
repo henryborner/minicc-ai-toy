@@ -1,0 +1,9 @@
+build/
+gen/
+__pycache__/
+*.o
+*.obj
+*.exe
+*.bin
+*.elf
+*.pyc
