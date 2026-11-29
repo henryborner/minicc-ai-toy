@@ -1,5 +1,6 @@
 build/
 gen/
+bugs/
 __pycache__/
 *.o
 *.obj

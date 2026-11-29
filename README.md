@@ -5,6 +5,8 @@
 
 # MiniCC
 
+![CI](https://github.com/henryborner/minicc-ai-toy/actions/workflows/ci.yml/badge.svg)
+
 MiniCC is a 13-file, C11-clean, freestanding-buildable, self-hosting **ISO/IEC 9899:2024 (C23)** compiler for 32-bit x86.
 
 It produces two kinds of output:
@@ -76,6 +78,37 @@ builds MiniCC on Ubuntu and then runs, forever:
 
 Every failure is archived to Google Drive with the exact reproducer command line.
 
+### Cloud Fuzzing (GitHub Actions)
+
+[`tools/cloud_fuzzer.py`](tools/cloud_fuzzer.py) packages the same two hunts (Csmith differential and
+dual-syntax inline-asm differential) plus the optional `cvise` minimizer into one standalone Python 3
+driver, and [`.github/workflows/fuzzer.yml`](.github/workflows/fuzzer.yml) runs it on GitHub-hosted
+runners, so nothing has to be installed locally:
+
+1. Open **Actions -> Cloud Fuzzer -> Run workflow** (works from a desktop browser, the GitHub mobile app,
+   or the mobile web UI).
+2. Pick a budget (`2`, `15`, `30`, `60`, `120` or `240` minutes), a `mode` (`both` = 75% Csmith + 25%
+   inline-asm, `csmith`, or `asm`), whether to minimize (`cvise`), and how many reproducers to keep per
+   failure signature.
+3. Watch the run, then read the **Job Summary** of the `fuzz` job: it renders a mobile-friendly Markdown
+   report with the run configuration, throughput counters, the top failure signatures, and inline `c`
+   code blocks for up to 10 minimized reproducers that are still interesting and small enough to read on
+   a phone. Every raw reproducer and log is also attached as the `minicc-fuzz-<run>-<attempt>` artifact
+   (kept for 30 days).
+
+The same workflow also runs automatically every night at 02:00 UTC+8 for 45 minutes with minimization
+enabled, which makes the repository a small continuous fuzzer with zero infrastructure. Finding bugs is
+the success condition, so the job stays green whenever the fuzzer finishes normally; a red run means the
+toolchain or the compiler binary itself was broken.
+
+Run it locally with the same options:
+
+```bash
+python3 build_minicc.py --host
+python3 tools/cloud_fuzzer.py --minicc build/minicc_host --bug-dir bugs \
+    --mode both --duration-min 15 --minimize --summary-md bugs/summary.md
+```
+
 ### Zero-IR `-O1` / `-Os` impact
 
 | Target | `-O0` | `-O1` | Change |
@@ -111,6 +144,8 @@ Executed against [`minios-ai-toy`](https://github.com/henryborner/minios-ai-toy)
 | `rt/include/` | 30 ISO C23 headers plus `fcntl.h`, `unistd.h`, `minios.h`, `sys/types.h` |
 | `examples/` | `HELLO.C` and `DRAW.C` — in-guest samples for the MiniOS shell |
 | `colab/` | `MiniCC_Colab_Fuzzer.ipynb` — continuous Csmith + inline-asm differential fuzzer for Google Colab |
+| `tools/` | `cloud_fuzzer.py` — standalone Csmith + dual-syntax inline-asm differential fuzzer with `cvise` minimization and a Markdown report |
+| `.github/workflows/` | `ci.yml` (build, frontend conformance, native ELF32 smoke) and `fuzzer.yml` (cloud fuzzing on GitHub Actions) |
 | `build_minicc.py` | Single build driver: runtime blob, frontend tests, host compiler, self-hosted `CC.BIN` |
 | `test_frontend.c` | Frontend conformance suite (1,455 checks) |
 

@@ -1,0 +1,104 @@
+name: Cloud Fuzzer
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: Total fuzzing budget in minutes
+        type: choice
+        options: ['2', '15', '30', '60', '120', '240']
+        default: '60'
+      mode:
+        description: Which fuzzer to run
+        type: choice
+        options: ['both', 'csmith', 'asm']
+        default: 'both'
+      minimize:
+        description: Shrink saved reproducers with cvise
+        type: boolean
+        default: true
+      max_same_signature:
+        description: Reproducers archived per failure signature (0 = unlimited)
+        type: string
+        default: '3'
+  schedule:
+    # Nightly at 02:00 UTC+8, a polite 45-minute run.
+    - cron: '0 18 * * *'
+
+concurrency:
+  group: minicc-cloud-fuzzer
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      DURATION_MIN: ${{ github.event_name == 'schedule' && '45' || inputs.duration_minutes }}
+      FUZZ_MODE: ${{ github.event_name == 'schedule' && 'both' || inputs.mode }}
+      MINIMIZE: ${{ github.event_name == 'schedule' && 'true' || inputs.minimize }}
+      MAX_SAME_SIG: ${{ github.event_name == 'schedule' && '3' || inputs.max_same_signature }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install fuzzing toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            csmith clang lld nasm gcc-multilib libc6-dev-i386 binutils
+
+      - name: Install cvise
+        if: github.event_name == 'schedule' || inputs.minimize
+        run: sudo apt-get install -y -qq cvise
+
+      - name: Build host compiler
+        run: python3 build_minicc.py --host
+
+      - name: Show effective run configuration
+        run: |
+          {
+            echo "duration_min=$DURATION_MIN"
+            echo "mode=$FUZZ_MODE"
+            echo "minimize=$MINIMIZE"
+            echo "max_same_signature=$MAX_SAME_SIG"
+            echo "workers=$(nproc)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run cloud fuzzer
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --minicc build/minicc_host
+            --bug-dir bugs
+            --mode "$FUZZ_MODE"
+            --duration-min "$DURATION_MIN"
+            --max-same-sig "$MAX_SAME_SIG"
+            --summary-md bugs/summary.md
+          )
+          if [ "$MINIMIZE" = "true" ]; then
+            ARGS+=(--minimize)
+          fi
+          python3 tools/cloud_fuzzer.py "${ARGS[@]}"
+
+      - name: Append fuzz report to job summary
+        if: always()
+        run: |
+          if [ -f bugs/summary.md ]; then
+            cat bugs/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No fuzz report was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload reproducers and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minicc-fuzz-${{ github.run_number }}-${{ github.run_attempt }}
+          path: bugs/
+          retention-days: 30
+          if-no-files-found: ignore

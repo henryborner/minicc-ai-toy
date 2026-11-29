@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Ubuntu toolchain packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang lld nasm gcc-multilib libc6-dev-i386 binutils
+
+      - name: Frontend conformance suite
+        run: python3 build_minicc.py --test-frontend
+
+      - name: Build host compiler
+        run: python3 build_minicc.py --host
+
+      - name: Build self-hosted compiler image
+        run: python3 build_minicc.py --cc
+
+      - name: Native ELF32 execution smoke test
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          cd "$WORK"
+
+          # 1) Plain C source compiled by MiniCC at -O1.
+          cat > hello.c <<'EOF'
+          #include <stdio.h>
+
+          int main(void)
+          {
+              int i;
+              int sum = 0;
+              for (i = 1; i <= 10; i++)
+                  sum += i;
+              printf("hello %d\n", sum);
+              return sum == 55 ? 0 : 1;
+          }
+          EOF
+
+          # 2) Standalone AT&T assembly translation unit.
+          cat > add3_att.s <<'EOF'
+          	.text
+          	.globl add3
+          	.type add3, @function
+          add3:
+          	pushl %ebp
+          	movl %esp, %ebp
+          	movl 8(%ebp), %eax
+          	addl 12(%ebp), %eax
+          	addl 16(%ebp), %eax
+          	popl %ebp
+          	ret
+          EOF
+
+          # 3) The same function written in Intel syntax.
+          cat > add3_intel.s <<'EOF'
+          	.intel_syntax noprefix
+          	.text
+          	.globl add3
+          	.type add3, @function
+          add3:
+          	push ebp
+          	mov ebp, esp
+          	mov eax, [ebp+8]
+          	add eax, [ebp+12]
+          	add eax, [ebp+16]
+          	pop ebp
+          	ret
+          EOF
+
+          cat > driver.c <<'EOF'
+          #include <stdio.h>
+
+          int add3(int a, int b, int c);
+
+          int main(void)
+          {
+              int value = add3(7, 11, 25);
+              printf("add3 %d\n", value);
+              return value == 43 ? 0 : 1;
+          }
+          EOF
+
+          MINICC="$GITHUB_WORKSPACE/build/minicc_host"
+
+          "$MINICC" -O1 -c hello.c -o hello.o
+          gcc -m32 -no-pie hello.o -o hello
+          ./hello | tee hello.out
+          grep -qx 'hello 55' hello.out
+
+          "$MINICC" -O1 -c add3_att.s -o add3_att.o
+          gcc -m32 -no-pie driver.c add3_att.o -o smoke_att
+          ./smoke_att | tee att.out
+          grep -qx 'add3 43' att.out
+
+          "$MINICC" -O1 -masm=intel -c add3_intel.s -o add3_intel.o
+          gcc -m32 -no-pie driver.c add3_intel.o -o smoke_intel
+          ./smoke_intel | tee intel.out
+          grep -qx 'add3 43' intel.out
+
+          file hello smoke_att smoke_intel
+          echo "ELF32 smoke test PASS"
+
+      - name: Write job summary
+        run: |
+          set -euo pipefail
+          HOST_SIZE=$(stat -c %s build/minicc_host)
+          CC_SIZE=$(stat -c %s build/cc.bin)
+          {
+            echo "## MiniCC CI"
+            echo ""
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Frontend conformance | 1,455 checks PASS |"
+            echo "| Host compiler | \`build/minicc_host\` = ${HOST_SIZE} B |"
+            echo "| Self-hosted compiler | \`build/cc.bin\` = ${CC_SIZE} B |"
+            echo "| Native ELF32 smoke (C + AT&T asm + Intel asm) | PASS |"
+          } >> "$GITHUB_STEP_SUMMARY"
