@@ -45,6 +45,7 @@ Audited against WG14 N3220 (the C23 working draft).
 | `__STDC_VERSION__` | `202311L` |
 | ISO C23 headers | **30 / 31** — only `<threads.h>` exempt via `__STDC_NO_THREADS__ == 1` |
 | Runtime exports | **418** (`rt_blob.bin` = **58,960 B**) |
+| Slim runtime exports | **107** (`rt_slim_blob.bin` = **8,048 B**) |
 | Integer types | `_BitInt(1..256)` |
 | Floating point | Hardware x87 `<fenv.h>`, `_Complex` + `<complex.h>` |
 | Formatting | Pure-integer Dragon4 `printf` / `snprintf` |
@@ -52,6 +53,21 @@ Audited against WG14 N3220 (the C23 working draft).
 | Other language features | VLAs, bit-fields, packed/aligned GNU attributes, full dual-syntax inline and standalone assembly |
 
 The 418 exports cover the runtime blob embedded into every generated executable: string/memory, stdio (including Dragon4 float formatting and `scanf`), malloc, wide strings, math, complex, bit-int helpers, `setjmp`, signals, time, locale, and the MiniOS syscall wrappers.
+
+### `--slim` lightweight runtime profile (`M20`)
+
+`--slim` (or `-mslim`) selects a second, much smaller embedded runtime. It keeps the integer/string core needed by small tools and future `.MEX` / `SHELL.MEX` apps and drops floating point, `scanf`, wide characters, locale, time, signal, `setjmp`, math and complex.
+
+| Property | Full runtime | `--slim` runtime |
+|---|---|---|
+| Blob | `rt_blob.bin` **58,960 B** | `rt_slim_blob.bin` **8,048 B** |
+| Exports | 418 | 107 |
+| `HELLO.C -O1` image | 59,728 B | **8,816 B** (UMPZ **5,375 B**) |
+| `DRAW.C -O1` image | 59,520 B | **8,608 B** (UMPZ **5,259 B**) |
+| Formatting | Dragon4 floats, `scanf` | integer/string/char/hex/pointer `printf` |
+| 64-bit arithmetic | full helper set | `__udivdi3` / `__umoddi3` / `__divdi3` / `__moddi3` |
+
+The default full ISO C23 runtime is unchanged; `--slim` only changes which embedded blob and export table are used for that compilation unit.
 
 ### Dual-syntax assembly (`M19a` / `M19b` / `M19c`)
 
@@ -170,7 +186,7 @@ sudo apt-get install -y clang lld nasm gcc-multilib libc6-dev-i386 binutils
 Tool discovery checks the `NASM`, `CLANG`, `LD_LLD`, `OBJDUMP`, and `OBJCOPY` environment variables first, then `PATH`, then the usual MSYS2 and POSIX install directories. The host compiler is `build/minicc_host.exe` on Windows and `build/minicc_host` on Linux/macOS.
 
 ```bash
-# Dual-compiler warning gate + frontend suite: 1,455 checks, 0 failures
+# Dual-compiler warning gate + frontend suite: 1,522 checks, 0 failures
 python build_minicc.py --test-frontend
 
 # Host compiler: build/minicc_host.exe (Windows) or build/minicc_host (Linux)
@@ -200,11 +216,18 @@ Assembly input works the same way:
 ./build/minicc_host -masm=intel -c add3.s -o a.o   # and the same file in Intel syntax
 ```
 
+Compile a small image with the lightweight runtime:
+
+```bash
+./build/minicc_host -O1 --slim examples/HELLO.C -o hello_slim.bin
+```
+
 On MiniOS itself:
 
 ```text
 cc HELLO.C -o HELLO.BIN
 cc DRAW.C  -o DRAW.BIN
+cc -O1 --slim HELLO.C -o HS.BIN
 ```
 
 Standard headers are embedded in the compiler binary, so no include path is required for normal use.

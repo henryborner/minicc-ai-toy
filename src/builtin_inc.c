@@ -15,12 +15,32 @@
 /* Runtime export lookup                                               */
 /* ------------------------------------------------------------------ */
 
+static int rt_slim_mode = 0;
+
+void rt_set_slim(int on)
+{
+    rt_slim_mode = on ? 1 : 0;
+}
+
+int rt_is_slim(void)
+{
+    return rt_slim_mode;
+}
+
 unsigned int rt_find_export(const char *name)
 {
     unsigned int i;
 
     if (!name)
         return 0;
+    if (rt_slim_mode) {
+        for (i = 0; i < RT_SLIM_EXPORT_COUNT; i++) {
+            if (rt_slim_exports[i].name &&
+                strcmp(rt_slim_exports[i].name, name) == 0)
+                return rt_slim_exports[i].addr;
+        }
+        return 0;
+    }
     for (i = 0; i < RT_EXPORT_COUNT; i++) {
         if (rt_exports[i].name && strcmp(rt_exports[i].name, name) == 0)
             return rt_exports[i].addr;
@@ -30,12 +50,22 @@ unsigned int rt_find_export(const char *name)
 
 unsigned int rt_blob_size(void)
 {
-    return RT_BLOB_SIZE;
+    return rt_slim_mode ? RT_SLIM_BLOB_SIZE : RT_BLOB_SIZE;
 }
 
 const unsigned char *rt_blob_data(void)
 {
-    return rt_blob;
+    return rt_slim_mode ? rt_slim_blob : rt_blob;
+}
+
+unsigned int rt_slim_blob_size(void)
+{
+    return RT_SLIM_BLOB_SIZE;
+}
+
+const unsigned char *rt_slim_blob_data(void)
+{
+    return rt_slim_blob;
 }
 
 /* ------------------------------------------------------------------ */

@@ -119,18 +119,68 @@ jobs:
           file hello smoke_att smoke_intel
           echo "ELF32 smoke test PASS"
 
+      - name: Slim runtime smoke test
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          cd "$WORK"
+
+          cat > slim.c <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          int main(void)
+          {
+              char *p = (char *)malloc(32);
+              if (!p)
+                  return 2;
+              strcpy(p, "slim");
+              printf("%s %d\n", p, (int)strlen(p));
+              free(p);
+              return 0;
+          }
+          EOF
+
+          "$GITHUB_WORKSPACE/build/minicc_host" -O1 --slim slim.c -o slim.bin
+          SIZE=$(stat -c %s slim.bin)
+          test "$SIZE" -gt 0
+          test "$SIZE" -le 16384
+          echo "slim image $SIZE B"
+
+          cat > bad.c <<'EOF'
+          #include <math.h>
+
+          int main(void)
+          {
+              return (int)sin(0.0);
+          }
+          EOF
+
+          if "$GITHUB_WORKSPACE/build/minicc_host" -O1 --slim bad.c -o bad.bin 2>bad.err; then
+            echo "expected --slim to reject sin" >&2
+            exit 1
+          fi
+          grep -qi "sin" bad.err
+          echo "slim full-runtime rejection PASS"
+
       - name: Write job summary
         run: |
           set -euo pipefail
           HOST_SIZE=$(stat -c %s build/minicc_host)
           CC_SIZE=$(stat -c %s build/cc.bin)
+          SLIM_SIZE=$(stat -c %s build/rt_slim_blob.bin)
+          FULL_RT_SIZE=$(stat -c %s build/rt_blob.bin)
           {
             echo "## MiniCC CI"
             echo ""
             echo "| Check | Result |"
             echo "|---|---|"
-            echo "| Frontend conformance | 1,499 checks PASS |"
+            echo "| Frontend conformance | 1,522 checks PASS |"
             echo "| Host compiler | \`build/minicc_host\` = ${HOST_SIZE} B |"
             echo "| Self-hosted compiler | \`build/cc.bin\` = ${CC_SIZE} B |"
+            echo "| Full runtime blob | \`build/rt_blob.bin\` = ${FULL_RT_SIZE} B |"
+            echo "| Slim runtime blob | \`build/rt_slim_blob.bin\` = ${SLIM_SIZE} B |"
+            echo "| Slim runtime smoke | \`--slim\` compile + full-only rejection PASS |"
             echo "| Native ELF32 smoke (C + AT&T asm + Intel asm) | PASS |"
           } >> "$GITHUB_STEP_SUMMARY"

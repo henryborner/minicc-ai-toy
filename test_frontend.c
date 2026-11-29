@@ -8116,6 +8116,55 @@ static void test_m20_pointer_signedness(void)
     cc_free(cc);
 }
 
+static void test_slim_runtime(void)
+{
+    printf("[test] --slim runtime profile\n");
+    check(rt_slim_blob_size() > 0 && rt_slim_blob_size() <= 16384,
+          "slim blob size is in 1..16,384 bytes");
+    check(!rt_is_slim(), "full runtime is selected by default");
+    check(rt_find_export("sin") != 0, "full runtime exports sin");
+    check(rt_find_export("scanf") != 0, "full runtime exports scanf");
+    check(rt_find_export("printf") != 0, "full runtime exports printf");
+    check(rt_blob_size() > rt_slim_blob_size(),
+          "full runtime blob is larger than the slim blob");
+    check(rt_blob_data() && rt_blob_data()[0] == 'U' &&
+              rt_blob_data()[1] == 'M' && rt_blob_data()[2] == 'P' &&
+              rt_blob_data()[3] == '1',
+          "full runtime blob starts with a UMP1 header");
+
+    rt_set_slim(1);
+    check(rt_is_slim(), "rt_set_slim(1) selects the slim runtime");
+    check(rt_find_export("printf") != 0, "slim runtime exports printf");
+    check(rt_find_export("malloc") != 0, "slim runtime exports malloc");
+    check(rt_find_export("minios_canvas_open") != 0,
+          "slim runtime exports minios_canvas_open");
+    check(rt_find_export("memcpy") != 0, "slim runtime exports memcpy");
+    check(rt_find_export("qsort") != 0, "slim runtime exports qsort");
+    check(rt_find_export("sin") == 0,
+          "slim runtime rejects full-only sin");
+    check(rt_find_export("scanf") == 0,
+          "slim runtime rejects full-only scanf");
+    check(rt_find_export("strftime") == 0,
+          "slim runtime rejects full-only strftime");
+    check(rt_blob_size() == rt_slim_blob_size(),
+          "rt_blob_size() follows the slim selection");
+    check(rt_blob_data() == rt_slim_blob_data(),
+          "rt_blob_data() follows the slim selection");
+    check(rt_blob_data() && rt_blob_data()[0] == 'U' &&
+              rt_blob_data()[1] == 'M' && rt_blob_data()[2] == 'P' &&
+              rt_blob_data()[3] == '1',
+          "slim runtime blob starts with a UMP1 header");
+
+    rt_set_slim(0);
+    check(!rt_is_slim(), "rt_set_slim(0) restores the full runtime");
+    check(rt_find_export("sin") != 0,
+          "full runtime exports sin again after reset");
+    check(rt_find_export("scanf") != 0,
+          "full runtime exports scanf again after reset");
+    check(rt_blob_size() > rt_slim_blob_size(),
+          "rt_blob_size() returns to the full runtime");
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = (argc > 1) ? argv[1] : ".";
@@ -8174,6 +8223,7 @@ int main(int argc, char **argv)
     test_m20_empty_aggregate();
     test_m20_scalar_braces();
     test_m20_pointer_signedness();
+    test_slim_runtime();
     printf("\n%d checks, %d failure%s\n", g_checks, g_failures,
            g_failures == 1 ? "" : "s");
     if (g_failures == 0)

@@ -24,11 +24,14 @@ extern int minios_wait(int pid, int nohang);
 static void usage(void)
 {
     printf("usage: cc [-I dir] [-D NAME[=VAL]] [-masm=att|intel] "
-           "[-c] [-O0|-O1|-Os] [-o OUT.BIN] FILE1.C [FILE2.C ...]\n");
+           "[-c] [-O0|-O1|-Os] [--slim] [-o OUT.BIN] "
+           "FILE1.C [FILE2.C ...]\n");
     printf("       cc [-I dir] [-D NAME[=VAL]] -run FILE.C [args...]\n");
     printf("       cc ... --allow-large-image FILE1.C ...\n");
     printf("       FILE may be .c, .s (raw assembly) or .S (preprocessed "
            "assembly)\n");
+    printf("       --slim links the compact integer/string runtime "
+           "(--slim / -mslim)\n");
 }
 
 /* M19a: exact `.s` / `.S` recognition (case matters on every host). */
@@ -146,6 +149,7 @@ int main(int argc, char **argv)
     int allow_large = 0;
     int obj_mode = 0;
     int opt_level = 0;
+    int slim_mode = 0;
 #ifdef MINICC_GUEST
     /* M11c `cc -run FILE.C [args...]` state. */
     const char *run_src = NULL;
@@ -229,6 +233,11 @@ int main(int argc, char **argv)
         }
         if (strcmp(a, "-c") == 0) {
             obj_mode = 1;
+            continue;
+        }
+        /* M20: select the compact `--slim` runtime profile. */
+        if (strcmp(a, "--slim") == 0 || strcmp(a, "-mslim") == 0) {
+            slim_mode = 1;
             continue;
         }
         if (strcmp(a, "-masm=intel") == 0) {
@@ -325,7 +334,10 @@ int main(int argc, char **argv)
     /* M13a: every `.c` operand is its own translation unit (own macros,
      * typedefs, tags and `static` names); external-linkage names are shared,
      * so `extern` declarations in one file bind to definitions in another.
-     * M19a: `.s` / `.S` operands become top-level assembly blocks instead. */
+     * M19a: `.s` / `.S` operands become top-level assembly blocks instead.
+     * M20: switch the runtime export table before any TU is parsed so every
+     * resolved symbol points at the selected (slim or full) blob. */
+    rt_set_slim(slim_mode);
     for (i = 0; i < nsource; i++) {
         int kind = asm_source_kind(sources[i]);
         if (kind == 1)
@@ -410,6 +422,7 @@ int main(int argc, char **argv)
     cg_output_free(&out);
 
 done:
+    rt_set_slim(0);
 #ifdef MINICC_GUEST
     {
         char note[96];

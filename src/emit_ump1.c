@@ -74,9 +74,17 @@ static int resolve_target(CcState *cc, CgOutput *out, CgFixup *f,
         CgSymLoc *loc = cg_find_sym(out, f->sym);
         if (!loc) {
             if (f->sym && f->sym->name) {
-                char msg[256];
-                snprintf(msg, sizeof(msg), "undefined symbol '%s'",
-                         f->sym->name);
+                char msg[320];
+                const char *hint = "";
+                if (rt_is_slim()) {
+                    rt_set_slim(0);
+                    if (rt_find_export(f->sym->name))
+                        hint = " (not in --slim runtime; drop --slim for "
+                               "full C23 runtime)";
+                    rt_set_slim(1);
+                }
+                snprintf(msg, sizeof(msg), "undefined symbol '%s'%s",
+                         f->sym->name, hint);
                 emit_error(cc, msg);
             } else {
                 emit_error(cc, "undefined symbol in relocation");

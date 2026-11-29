@@ -907,6 +907,11 @@ const char *cc_builtin_header(const char *name, int *len_out);
 unsigned int rt_find_export(const char *name);
 unsigned int rt_blob_size(void);
 const unsigned char *rt_blob_data(void);
+/* M20: select the compact `--slim` runtime export table / blob. */
+void rt_set_slim(int on);
+int rt_is_slim(void);
+unsigned int rt_slim_blob_size(void);
+const unsigned char *rt_slim_blob_data(void);
 
 /* Lexer (used by the preprocessor and by tests). */
 int cc_lex(CcState *cc, const char *file, const char *src, int len,

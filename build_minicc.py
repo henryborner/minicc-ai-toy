@@ -56,6 +56,8 @@ FRONTEND_TEST = MINICC / "test_frontend.c"
 
 RT_ELF = BUILD / "rt_blob.elf"
 RT_BIN = BUILD / "rt_blob.bin"
+RT_SLIM_ELF = BUILD / "rt_slim_blob.elf"
+RT_SLIM_BIN = BUILD / "rt_slim_blob.bin"
 RT_EMBED = GEN / "rt_embed.h"
 
 CC_ELF = BUILD / "cc.elf"
@@ -116,6 +118,18 @@ RT_SRCS = [
 RT_ASM_SRCS = [
     "rt_start.asm",
     "rt_setjmp.asm",
+]
+
+# M20 `--slim` profile: a deliberately small libc subset.  rt_slim_libc.c is
+# linked ONLY into rt_slim_blob.bin; it must never join RT_SRCS because its
+# symbols overlap rt_libc.c / rt_stdio.c.
+RT_SLIM_SRCS = [
+    "rt_minios.c",
+    "rt_malloc.c",
+    "rt_slim_libc.c",
+]
+RT_SLIM_ASM_SRCS = [
+    "rt_start.asm",
 ]
 
 
@@ -326,6 +340,47 @@ PUBLIC_FUNCTIONS = [
     "__rt_cmul_d", "__rt_cdiv_d", "__rt_cmul_f", "__rt_cdiv_f",
 ]
 
+# M20: symbols exported by the `--slim` runtime profile.  Keep this list in
+# sync with rt/rt_slim_libc.c; --undefined keeps every entry alive through
+# --gc-sections.
+SLIM_PUBLIC_FUNCTIONS = [
+    # rt_malloc.c
+    "malloc", "calloc", "realloc", "free",
+    # rt_slim_libc.c - string / memory
+    "memcpy", "memmove", "memset", "memcmp", "memchr",
+    "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy",
+    "strcat", "strncat", "strchr", "strrchr", "strstr", "strdup",
+    # rt_slim_libc.c - ctype
+    "isdigit", "isxdigit", "isalpha", "isalnum", "isspace", "isprint",
+    "isupper", "islower", "toupper", "tolower",
+    # rt_slim_libc.c - conversion / sort
+    "atoi", "atol", "strtol", "strtoul", "abs", "labs", "qsort",
+    # rt_slim_libc.c - formatted output
+    "printf", "vprintf", "snprintf", "vsnprintf", "sprintf", "vfprintf",
+    "fprintf", "puts", "putchar", "getchar", "fputs", "fputc",
+    # rt_slim_libc.c - streams
+    "rt_stdin", "rt_stdout", "rt_stderr", "stdin", "stdout", "stderr",
+    "fopen", "fclose", "fread", "fwrite", "fseek", "ftell",
+    "feof", "ferror", "fflush", "fgets",
+    # rt_slim_libc.c - POSIX I/O
+    "open", "close", "read", "write", "lseek", "unlink", "remove",
+    # rt_slim_libc.c - lifecycle
+    "rt_init", "rt_fini", "__rt_errno_location", "__rt_errno",
+    "exit", "_Exit", "abort",
+    # rt_slim_libc.c - 64-bit compiler helpers
+    "__udivdi3", "__umoddi3", "__divdi3", "__moddi3",
+    # rt_minios.c - MiniOS canvas / task API
+    "minios_ticks_ms", "minios_sleep_ms", "minios_spawn",
+    "minios_spawn_args", "minios_wait",
+    "minios_serial_write", "minios_serial_read", "minios_beep",
+    "minios_sync", "minios_getchar_nb",
+    "minios_canvas_open", "minios_canvas_close", "minios_canvas_clear",
+    "minios_canvas_pixel", "minios_canvas_rect", "minios_canvas_line",
+    "minios_canvas_box", "minios_canvas_circle", "minios_canvas_text",
+    "minios_canvas_batch", "minios_canvas_present", "minios_canvas_event",
+    "minios_canvas_size",
+]
+
 RT_CFLAGS = [
     "--target=i386-unknown-none-elf",
     "-m32",
@@ -350,6 +405,37 @@ RT_CFLAGS = [
     f"-I{RT_INCLUDE}",
     f"-I{RT}",
 ]
+
+# M20 `--slim` profile flags: same freestanding i386 ABI, but -Oz + -Werror so
+# the slim blob is tiny and the warning gate is enforced.
+SLIM_CFLAGS = [
+    "--target=i386-unknown-none-elf",
+    "-m32",
+    "-march=i586",
+    "-Oz",
+    "-std=c11",
+    "-ffreestanding",
+    "-fno-builtin",
+    "-fno-zero-initialized-in-bss",
+    "-fno-pic",
+    "-fno-pie",
+    "-fno-stack-protector",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-mno-sse",
+    "-mno-mmx",
+    "-m80387",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    f"-I{RT_INCLUDE}",
+    f"-I{RT}",
+]
+
+RT_SLIM_MAX_BYTES = 16384
+RT_SLIM_TARGET_BYTES = 12288
 
 
 # Cross-platform tool discovery (M19d).  `$NASM` / `$CLANG` / `$LD_LLD` /
@@ -425,21 +511,37 @@ def compiler_sources() -> list[Path]:
 
 
 def runtime_c_sources() -> list[Path]:
-    """Registered rt/*.c sources plus any other *.c in that dir."""
+    """Registered full-runtime rt/*.c sources (RT_SRCS only).
+
+    M20: this is deliberately explicit instead of globbing the directory so
+    rt_slim_libc.c can never leak into rt_blob.bin / CC.BIN, where it would
+    duplicate symbols with rt_libc.c and rt_stdio.c.
+    """
     listed = [RT / name for name in RT_SRCS]
     missing = [str(p.relative_to(ROOT)) for p in listed if not p.exists()]
     if missing:
         raise SystemExit(
             "[minicc] missing runtime source(s): " + ", ".join(missing))
-    extra = [p for p in sorted(RT.glob("*.c")) if p.name not in RT_SRCS]
-    return listed + extra
+    return listed
 
 
-def assemble_runtime_objects(nasm: str, prefix: str,
-                             blob_mode: bool) -> list[Path]:
-    """Assemble every hand-written NASM runtime module (M11b setjmp)."""
+def slim_runtime_c_sources() -> list[Path]:
+    """Registered rt/*.c sources for the `--slim` runtime."""
+    listed = [RT / name for name in RT_SLIM_SRCS]
+    missing = [str(p.relative_to(ROOT)) for p in listed if not p.exists()]
+    if missing:
+        raise SystemExit(
+            "[minicc] missing slim runtime source(s): " + ", ".join(missing))
+    return listed
+
+
+def assemble_runtime_objects(nasm: str, prefix: str, blob_mode: bool,
+                             asm_srcs: list[str] | None = None) -> list[Path]:
+    """Assemble every requested hand-written NASM runtime module."""
+    if asm_srcs is None:
+        asm_srcs = RT_ASM_SRCS
     objects: list[Path] = []
-    for name in RT_ASM_SRCS:
+    for name in asm_srcs:
         src = RT / name
         if not src.exists():
             raise SystemExit(f"[minicc] missing runtime assembly: {src}")
@@ -567,8 +669,88 @@ def build_runtime() -> tuple[int, int]:
         )
 
     exports = sorted((name, symbols[name]) for name in PUBLIC_FUNCTIONS)
-    write_embed(exports, raw)
+    slim_raw, slim_exports = build_slim_blob(nasm, clang, ld, objdump, objcopy)
+    write_embed(exports, raw, slim_exports, slim_raw)
+    print(f"[minicc] rt_blob.bin {len(raw):,} B "
+          f"({len(exports)} exports), rt_slim_blob.bin {len(slim_raw):,} B "
+          f"({len(slim_exports)} exports)")
     return len(raw), len(exports)
+
+
+def build_slim_blob(nasm: str, clang: str, ld: str, objdump: str,
+                    objcopy: str) -> tuple[bytes, list[tuple[str, int]]]:
+    """M20: link the small `--slim` runtime blob (rt_slim_blob.bin)."""
+    objects = assemble_runtime_objects(nasm, "rts", blob_mode=True,
+                                       asm_srcs=RT_SLIM_ASM_SRCS)
+    for src in slim_runtime_c_sources():
+        obj = BUILD / f"slim_obj_{src.stem}.o"
+        print(f"[minicc] clang --slim {src.name}")
+        run([clang, *SLIM_CFLAGS, "-c", str(src), "-o", str(obj)])
+        objects.append(obj)
+
+    print("[minicc] linking rt_slim_blob.elf")
+    link_cmd = [
+        ld,
+        "-m", "elf_i386",
+        "--gc-sections",
+        "-T", str(RT / "rt_linker.ld"),
+        "-o", str(RT_SLIM_ELF),
+    ]
+    for name in SLIM_PUBLIC_FUNCTIONS:
+        link_cmd.append(f"--undefined={name}")
+    link_cmd.extend(str(o) for o in objects)
+    run(link_cmd)
+
+    run([objcopy, "-O", "binary", str(RT_SLIM_ELF), str(RT_SLIM_BIN)])
+    raw = RT_SLIM_BIN.read_bytes()
+
+    if len(raw) < 32 or raw[:4] != b"UMP1":
+        raise SystemExit("[minicc] rt_slim_blob.bin has no valid UMP1 header")
+
+    entry_off, image_size, bss_size, heap_size, ro_size = struct.unpack_from(
+        "<IIIII", raw, 4
+    )
+    user_main, magic = struct.unpack_from("<II", raw, 24)
+
+    if image_size < 32:
+        raise SystemExit(f"[minicc] slim: bad image_size {image_size}")
+    if len(raw) > image_size:
+        raw = raw[:image_size]
+    elif len(raw) < image_size:
+        raw += bytes(image_size - len(raw))
+    if bss_size != 0:
+        raise SystemExit(
+            f"[minicc] rt_slim_blob must have zero BSS, got {bss_size}")
+    if ro_size != 0:
+        raise SystemExit(
+            f"[minicc] rt_slim_blob ro_size must be 0, got {ro_size}")
+    if magic != RT_MAGIC:
+        raise SystemExit(f"[minicc] slim: bad rt_magic 0x{magic:08x}")
+    if entry_off < 32 or entry_off >= image_size:
+        raise SystemExit(f"[minicc] slim: bad entry_offset {entry_off}")
+    if user_main != 0:
+        raise SystemExit("[minicc] slim: user_main slot must start as 0")
+    if heap_size == 0:
+        raise SystemExit("[minicc] slim: heap_size hint must be non-zero")
+    if len(raw) > RT_SLIM_MAX_BYTES:
+        raise SystemExit(
+            f"[minicc] rt_slim_blob.bin is {len(raw)} bytes, hard cap "
+            f"{RT_SLIM_MAX_BYTES}")
+    if len(raw) > RT_SLIM_TARGET_BYTES:
+        print(f"[minicc] WARNING: rt_slim_blob.bin {len(raw)} B exceeds the "
+              f"{RT_SLIM_TARGET_BYTES} B target (hard cap {RT_SLIM_MAX_BYTES})")
+
+    RT_SLIM_BIN.write_bytes(raw)
+
+    symbols = parse_symbols(objdump, RT_SLIM_ELF)
+    missing = [name for name in SLIM_PUBLIC_FUNCTIONS if name not in symbols]
+    if missing:
+        raise SystemExit(
+            "[minicc] slim exported symbols stripped or missing: "
+            + ", ".join(missing))
+
+    exports = sorted((name, symbols[name]) for name in SLIM_PUBLIC_FUNCTIONS)
+    return raw, exports
 
 
 def ensure_runtime() -> None:
@@ -669,7 +851,8 @@ def build_cc(stage_to_c_build: bool = False) -> Path:
     return CC_BIN
 
 
-def write_embed(exports: list[tuple[str, int]], blob: bytes) -> None:
+def write_embed(exports: list[tuple[str, int]], blob: bytes,
+                slim_exports: list[tuple[str, int]], slim_blob: bytes) -> None:
     lines: list[str] = []
     lines.append("/* Auto-generated by build_minicc.py --rt-only. */")
     lines.append("/* 100% original MIT runtime; do not edit by hand. */")
@@ -702,13 +885,37 @@ def write_embed(exports: list[tuple[str, int]], blob: bytes) -> None:
         "((unsigned int)(sizeof(rt_exports) / sizeof(rt_exports[0])))"
     )
     lines.append("")
+    lines.append("/* M20 `--slim` profile: integer/string-only lightweight runtime. */")
+    lines.append("static const unsigned char rt_slim_blob[] = {")
+    for off in range(0, len(slim_blob), 16):
+        chunk = slim_blob[off:off + 16]
+        lines.append("    " + ", ".join(f"0x{b:02x}" for b in chunk) + ",")
+    lines.append("};")
+    lines.append("")
+    lines.append("static const RtExport rt_slim_exports[] = {")
+    for name, addr in slim_exports:
+        lines.append(f'    {{ "{name}", 0x{addr:08x}u }},')
+    lines.append("};")
+    lines.append("")
+    lines.append("#define RT_SLIM_BLOB_SIZE ((unsigned int)sizeof(rt_slim_blob))")
+    lines.append(
+        "#define RT_SLIM_EXPORT_COUNT "
+        "((unsigned int)(sizeof(rt_slim_exports) / sizeof(rt_slim_exports[0])))"
+    )
+    lines.append("")
     lines.append("#endif /* MINICC_RT_EMBED_H */")
     lines.append("")
     RT_EMBED.write_text("\n".join(lines), encoding="ascii")
 
 
 def runtime_is_stale() -> bool:
-    if not RT_EMBED.exists() or not RT_BIN.exists():
+    if not RT_EMBED.exists() or not RT_BIN.exists() or not RT_SLIM_BIN.exists():
+        return True
+    try:
+        if "RT_SLIM_BLOB_SIZE" not in RT_EMBED.read_text(encoding="ascii",
+                                                         errors="replace"):
+            return True
+    except OSError:
         return True
     embed_mtime = RT_EMBED.stat().st_mtime
     for path in RT.rglob("*"):
@@ -851,8 +1058,8 @@ def main() -> int:
         clean()
 
     if args.test_frontend:
-        if not RT_EMBED.exists():
-            print("[minicc] rt_embed.h missing; building runtime first")
+        if runtime_is_stale():
+            print("[minicc] rt_embed.h missing/stale; building runtime first")
             build_runtime()
         return run_frontend_tests()
 
