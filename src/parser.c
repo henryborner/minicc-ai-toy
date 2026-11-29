@@ -558,6 +558,42 @@ static int ptr_compat(Type *a, Type *b)
     return type_compat(a->base, b->base);
 }
 
+/* ISO C 6.5.16.1 and 6.5.9 make pointers to differently signed versions of
+ * the same integer type incompatible, but GCC ("-Wpointer-sign") and Clang
+ * treat the conversion as a warning rather than a hard error.  Report whether
+ * `a` and `b` point to integer types that agree in kind, size and atomicity
+ * and differ only in `is_unsigned`.  Top-level qualifiers on the pointed-to
+ * types are ignored, matching the usual qualification-conversion rules. */
+static int ptr_signedness_only(Type *a, Type *b)
+{
+    Type *pa;
+    Type *pb;
+
+    if (!a || !b || a->kind != TY_PTR || b->kind != TY_PTR)
+        return 0;
+    pa = a->base;
+    pb = b->base;
+    if (!pa || !pb || !cc_is_integer(pa) || !cc_is_integer(pb))
+        return 0;
+    if (pa->kind == TY_ENUM || pb->kind == TY_ENUM ||
+        pa->kind == TY_BITINT || pb->kind == TY_BITINT)
+        return 0;
+    return pa->kind == pb->kind && pa->size == pb->size &&
+           pa->is_atomic == pb->is_atomic &&
+           pa->is_unsigned != pb->is_unsigned;
+}
+
+/* Accept a pointer conversion that differs only in target signedness with the
+ * GCC/Clang-style warning.  Returns 1 when the diagnostic was emitted. */
+static int ptr_sign_warn(Parser *p, Token *tok, Type *a, Type *b)
+{
+    if (!ptr_signedness_only(a, b))
+        return 0;
+    cc_warn(p->cc, tok ? tok->file : NULL, tok ? tok->line : 0,
+            tok ? tok->col : 0, "pointer targets differ in signedness");
+    return 1;
+}
+
 /* Lvalue conversion drops the top-level `_Atomic` qualifier (C11 6.3.2.1,
  * M8d).  The object's type keeps the flag so code generation still knows it
  * must emit atomic instructions; expression result types use this copy. */
@@ -577,6 +613,23 @@ static Type *promote_int(CcState *cc, Type *t)
 {
     if (!t)
         return cc->ty_int;
+    /* ISO C 6.3.1.1(2): a bit-field promotes to `int` when an int can
+     * represent every value it can hold (as restricted by its width), and to
+     * `unsigned int` otherwise.  On ILP32 that means:
+     *   - signed bit-fields of width 1..32 promote to int;
+     *   - unsigned bit-fields of width 1..31 promote to int (their maximum
+     *     2^width - 1 <= INT_MAX);
+     *   - unsigned bit-fields of width 32 promote to unsigned int;
+     *   - wider bit-fields keep their declared (64-bit) type.
+     * C23 `_BitInt(N)` bit-fields do not undergo the standard promotions. */
+    if (t->bitfield_width > 0 && t->kind != TY_BITINT) {
+        int w = t->bitfield_width;
+        if (w > 32)
+            return strip_atomic(cc, t);
+        if (w >= 32 && t->is_unsigned)
+            return cc->ty_uint;
+        return cc->ty_int;
+    }
     switch (t->kind) {
     case TY_BOOL:
     case TY_CHAR:
@@ -3691,7 +3744,7 @@ static Node *make_bin_raw(Parser *p, Op op, Node *l, Node *r, Token *tok)
             return n;
         }
         if (lt->kind == TY_PTR && rt->kind == TY_PTR) {
-            if (!ptr_compat(lt, rt))
+            if (!ptr_compat(lt, rt) && !ptr_sign_warn(p, tok, lt, rt))
                 perrf(p, tok, "incompatible pointer types in subtraction");
             n->type = p->cc->ty_long;
             n->scale = (lt->base && lt->base->size) ? lt->base->size : 1;
@@ -3771,7 +3824,7 @@ static Node *make_bin_raw(Parser *p, Op op, Node *l, Node *r, Token *tok)
                     perrf(p, tok, "comparison between 'nullptr' and a "
                                   "non-pointer value");
             } else if (lp && rp) {
-                if (!ptr_compat(lt, rt))
+                if (!ptr_compat(lt, rt) && !ptr_sign_warn(p, tok, lt, rt))
                     perrf(p, tok, "comparison of incompatible pointer types");
             } else if (lp) {
                 if (!is_null_const(r))
@@ -3923,7 +3976,10 @@ static Node *make_assign_raw(Parser *p, Op op, Node *lhs, Node *rhs, Token *tok)
     }
 
     if (op == OP_ASSIGN) {
-        if (!assign_ok(lhs->type, cc_decay(p->cc, rhs->type), rhs)) {
+        Type *rt = cc_decay(p->cc, rhs->type);
+        if (!assign_ok(lhs->type, rt, rhs)) {
+            if (ptr_sign_warn(p, tok, lhs->type, rt))
+                return n;
             if (is_nullptr_expr(rhs) && !nullptr_target_ok(lhs->type))
                 perrf(p, tok, "cannot implicitly convert 'nullptr' to a "
                               "non-pointer type");
@@ -4516,7 +4572,27 @@ static InitItem *parse_braced(Parser *p, Type *ty, int off)
     if (ty->kind != TY_ARRAY && ty->kind != TY_STRUCT &&
         ty->kind != TY_UNION) {
         InitItem *it;
-        Node *e = parse_assignment(p);
+        Node *e;
+
+        /* ISO C 6.7.9 allows a scalar initializer to be enclosed in braces
+         * (`int x = {1};`).  Nested braces (`int x = {{1}};`, `int x = {{}};`)
+         * are accepted by GCC and Clang with -Wbraces/-Wmissing-braces; they
+         * are not constraint violations.  Recurse so `{{}}` still means a
+         * zero initializer. */
+        if (at(p, TK_LBRACE)) {
+            InitItem *inner;
+
+            cc_warn(p->cc, open->file, open->line, open->col,
+                    "braces around scalar initializer");
+            inner = parse_braced(p, ty, off);
+            if (!inner)
+                return NULL;
+            (void)accept(p, TK_COMMA);
+            expect(p, TK_RBRACE, "'}'");
+            return inner;
+        }
+
+        e = parse_assignment(p);
         if (is_nullptr_expr(e) && !nullptr_target_ok(ty))
             perrf(p, open, "cannot implicitly convert 'nullptr' to a "
                            "non-pointer type");
@@ -5566,9 +5642,14 @@ static Node *parse_primary(Parser *p)
 
 static int assign_to_type(Parser *p, Node *arg, Type *param, Token *tok)
 {
+    Type *at;
+
     if (param->kind == TY_PTR && is_null_const(arg))
         return 1;
-    if (assign_ok(param, cc_decay(p->cc, arg->type), arg))
+    at = cc_decay(p->cc, arg->type);
+    if (assign_ok(param, at, arg))
+        return 1;
+    if (ptr_sign_warn(p, tok, param, at))
         return 1;
     if (is_nullptr_expr(arg) && !nullptr_target_ok(param))
         perrf(p, tok, "cannot implicitly convert 'nullptr' to a "
@@ -5740,6 +5821,15 @@ static Node *parse_postfix_ops(Parser *p, Node *e)
             n->type = st->is_const
                           ? cc_type_qual(p->cc, m->type, 1)
                           : m->type;
+            /* A bit-field expression carries its declared width so that the
+             * integer promotions (ISO C 6.3.1.1) can see it.  The load/store
+             * paths keep using `n->member` for masking and extension. */
+            if (m->is_bitfield && n->type) {
+                Type *bt = (Type *)cc_alloc(p->cc, (int)sizeof(Type));
+                *bt = *n->type;
+                bt->bitfield_width = m->bit_width;
+                n->type = bt;
+            }
             e = n;
             continue;
         }
@@ -6190,6 +6280,8 @@ static Node *parse_conditional_raw(Parser *p)
                 } else {
                     rt = b;
                 }
+            } else if (ptr_sign_warn(p, t, a, b)) {
+                rt = a;
             } else
                 perrf(p, t, "incompatible pointer types in conditional");
         } else if (a->kind == TY_NULLPTR && b->kind == TY_NULLPTR) {
@@ -6896,7 +6988,9 @@ static Node *parse_statement(Parser *p)
                                   "void function should not return a value");
                     } else if (!assign_ok(rt, cc_decay(p->cc, n->lhs->type),
                                           n->lhs)) {
-                        perrf(p, t, "return type mismatch");
+                        if (!ptr_sign_warn(p, t, rt,
+                                           cc_decay(p->cc, n->lhs->type)))
+                            perrf(p, t, "return type mismatch");
                     }
                 }
             }

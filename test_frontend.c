@@ -7812,6 +7812,310 @@ static void test_c23_complex(void)
     cc_free(cc);
 }
 
+/* ------------------------------------------------------------------ */
+/* M20: regressions pinned from the first Cloud Fuzzer triage          */
+/* ------------------------------------------------------------------ */
+
+/* .data fixup that carries a static pointer initializer's addend. */
+static CgFixup *data_fixup_for(CgOutput *out, Sym *s)
+{
+    CgSymLoc *loc;
+    CgFixup *f;
+
+    if (!out || !s)
+        return NULL;
+    loc = cg_find_sym(out, s);
+    if (!loc || loc->sec != CG_SEC_DATA)
+        return NULL;
+    for (f = out->fixups; f; f = f->next) {
+        if (f->patch_sec == CG_SEC_DATA && f->patch_off == loc->off)
+            return f;
+    }
+    return NULL;
+}
+
+/* ISO C 6.3.1.1(2): narrow unsigned bit-fields promote to signed int. */
+static void test_m20_bitfield_promotion(void)
+{
+    CcState *cc = make_cc();
+    const char *src =
+        "struct BF {\n"
+        "    signed int s21 : 21;\n"
+        "    unsigned int u21 : 21;\n"
+        "    unsigned int u32 : 32;\n"
+        "    signed int s32 : 32;\n"
+        "    unsigned char u8 : 8;\n"
+        "    unsigned long long u40 : 40;\n"
+        "};\n"
+        "static struct BF g_bf;\n"
+        "int p_u21  = _Generic(g_bf.u21 + 0, int: 1, unsigned: 2, default: 0);\n"
+        "int p_s21  = _Generic(g_bf.s21 + 0, int: 1, unsigned: 2, default: 0);\n"
+        "int p_u32  = _Generic(g_bf.u32 + 0, int: 1, unsigned: 2, default: 0);\n"
+        "int p_s32  = _Generic(g_bf.s32 + 0, int: 1, unsigned: 2, default: 0);\n"
+        "int p_u8   = _Generic(+g_bf.u8, int: 1, unsigned: 2, default: 0);\n"
+        "int p_shl  = _Generic(g_bf.u21 << 1, int: 1, unsigned: 2, default: 0);\n"
+        "int p_shr  = _Generic(g_bf.u21 >> 1, int: 1, unsigned: 2, default: 0);\n"
+        "int p_tern = _Generic(1 ? g_bf.u21 : 0, int: 1, unsigned: 2, default: 0);\n"
+        "int p_not  = _Generic(~g_bf.u21, int: 1, unsigned: 2, default: 0);\n"
+        "int p_u40  = _Generic(g_bf.u40 + 0, unsigned long long: 3, default: 0);\n"
+        "int p_cmp(void) { return g_bf.u21 >= -1; }\n";
+    int64_t v;
+    int ok;
+
+    printf("[test] M20 narrow bit-field integer promotions\n");
+    check(parse_ok(cc, "m20_bfpromo.c", src),
+          "bit-field promotion source parses");
+    v = global_int(cc, "p_u21", &ok);
+    check(ok && v == 1, "unsigned:21 bit-field promotes to int");
+    v = global_int(cc, "p_s21", &ok);
+    check(ok && v == 1, "signed:21 bit-field promotes to int");
+    v = global_int(cc, "p_u32", &ok);
+    check(ok && v == 2, "unsigned:32 bit-field stays unsigned int");
+    v = global_int(cc, "p_s32", &ok);
+    check(ok && v == 1, "signed:32 bit-field promotes to int");
+    v = global_int(cc, "p_u8", &ok);
+    check(ok && v == 1, "unary + on unsigned:8 bit-field yields int");
+    v = global_int(cc, "p_shl", &ok);
+    check(ok && v == 1, "left shift of unsigned:21 bit-field yields int");
+    v = global_int(cc, "p_shr", &ok);
+    check(ok && v == 1, "right shift of unsigned:21 bit-field yields int");
+    v = global_int(cc, "p_tern", &ok);
+    check(ok && v == 1, "ternary with unsigned:21 bit-field yields int");
+    v = global_int(cc, "p_not", &ok);
+    check(ok && v == 1, "complement of unsigned:21 bit-field yields int");
+    v = global_int(cc, "p_u40", &ok);
+    check(ok && v == 3, "unsigned:40 bit-field keeps unsigned long long");
+    /* The code generator must pick a signed comparison (`setge`). */
+    {
+        CgOutput out;
+        Sym *fn = cc_find_global(cc, "p_cmp");
+        int found = 0;
+        int i;
+
+        cg_output_init(&out, cc);
+        check(cg_generate(cc, &out) == 0, "bit-field promotion code-generates");
+        if (fn && fn->body) {
+            for (i = 0; i + 3 < out.text.len; i++) {
+                /* setge al = 0F 9D C0 */
+                if ((unsigned char)out.text.data[i] == 0x0F &&
+                    (unsigned char)out.text.data[i + 1] == 0x9D &&
+                    (unsigned char)out.text.data[i + 2] == 0xC0) {
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        check(found, "bit-field comparison of unsigned:21 emits setge");
+        cg_output_free(&out);
+    }
+    cc_free(cc);
+}
+
+/* Static address constants: nested indexing, dereference and OP_SUB. */
+static void test_m20_addr_const(void)
+{
+    CcState *cc = make_cc();
+    const char *src =
+        "static int ga[4][5];\n"
+        "static int gb[3][4][5];\n"
+        "static int gc[2][3];\n"
+        "static int *p1 = &ga[2][3];\n"
+        "static int *p2 = &gb[1][2][3];\n"
+        "static int *p3 = &ga[2][3] - 1;\n"
+        "static int *p4 = 2 + &ga[1][1];\n"
+        "static int *p5 = &gb[1][2][3] - 2;\n"
+        "static int (*prow)[3] = gc;\n"
+        "static int *p6 = &(*gc)[1];\n"
+        "static int *p7 = &(*gb)[0][2];\n"
+        "static int fn(void) { return 7; }\n"
+        "static int (*pf)(void) = &fn;\n"
+        "static int (*pf2)(void) = fn;\n";
+    CgOutput out;
+    CgFixup *fx;
+    Sym *ga;
+    Sym *gb;
+
+    printf("[test] M20 static address constants\n");
+    check(parse_ok(cc, "m20_addrconst.c", src),
+          "static address-constant source parses");
+    cg_output_init(&out, cc);
+    check(cg_generate(cc, &out) == 0, "static address constants generate");
+    ga = cc_find_global(cc, "ga");
+    gb = cc_find_global(cc, "gb");
+    fx = data_fixup_for(&out, cc_find_global(cc, "p1"));
+    check(fx && fx->target_kind == CG_TGT_SYM && fx->sym == ga &&
+              fx->addend == 52,
+          "2-D &ga[2][3] addend");
+    fx = data_fixup_for(&out, cc_find_global(cc, "p2"));
+    check(fx && fx->sym == gb && fx->addend == 132,
+          "3-D &gb[1][2][3] addend");
+    fx = data_fixup_for(&out, cc_find_global(cc, "p3"));
+    check(fx && fx->sym == ga && fx->addend == 48,
+          "&ga[2][3] - 1 subtracts one element");
+    fx = data_fixup_for(&out, cc_find_global(cc, "p4"));
+    check(fx && fx->sym == ga && fx->addend == 32,
+          "2 + &ga[1][1] adds two elements");
+    fx = data_fixup_for(&out, cc_find_global(cc, "p5"));
+    check(fx && fx->sym == gb && fx->addend == 124,
+          "&gb[1][2][3] - 2 subtracts two elements");
+    fx = data_fixup_for(&out, cc_find_global(cc, "p6"));
+    check(fx && fx->target_kind == CG_TGT_SYM && fx->sym != NULL &&
+              fx->addend == 4,
+          "&(*gc)[1] dereferences an array lvalue");
+    fx = data_fixup_for(&out, cc_find_global(cc, "p7"));
+    check(fx && fx->sym == gb && fx->addend == 8,
+          "&(*gb)[0][2] handles a nested dereference");
+    fx = data_fixup_for(&out, cc_find_global(cc, "pf"));
+    check(fx && fx->target_kind == CG_TGT_SYM && fx->addend == 0 &&
+              fx->sym == cc_find_global(cc, "fn"),
+          "&fn is a static function address constant");
+    fx = data_fixup_for(&out, cc_find_global(cc, "pf2"));
+    check(fx && fx->sym == cc_find_global(cc, "fn") && fx->addend == 0,
+          "a function designator decays to its address");
+    cg_output_free(&out);
+    cc_free(cc);
+}
+
+/* GNU zero-sized struct/union objects must be complete and emittable. */
+static void test_m20_empty_aggregate(void)
+{
+    CcState *cc = make_cc();
+    const char *src =
+        "struct Empty { };\n"
+        "union EmptyU { };\n"
+        "static struct Empty ge;\n"
+        "static union EmptyU gu;\n"
+        "static struct Empty ge2[2];\n"
+        "static int after = 42;\n"
+        "int use_local(void) { struct Empty le; le = ge; return 0; }\n";
+    CgOutput out;
+    Sym *ge;
+    int64_t v;
+    int ok;
+
+    printf("[test] M20 zero-sized struct/union objects\n");
+    check(parse_ok(cc, "m20_empty.c", src),
+          "empty struct/union source parses");
+    ge = cc_find_global(cc, "ge");
+    check(ge && ge->type && ge->type->size == 0 && ge->type->align == 1,
+          "empty struct has size 0 and alignment 1");
+    check(cc_find_global(cc, "gu") &&
+              cc_find_global(cc, "gu")->type->size == 0,
+          "empty union has size 0");
+    cg_output_init(&out, cc);
+    check(cg_generate(cc, &out) == 0 &&
+              out.failed == 0,
+          "empty struct/union objects code-generate");
+    check(cg_find_sym(&out, ge) != NULL,
+          "zero-sized .bss symbol is laid out");
+    v = global_int(cc, "after", &ok);
+    check(ok && v == 42, "object after a zero-sized one is unaffected");
+    cg_output_free(&out);
+    cc_free(cc);
+}
+
+/* Nested braces around a scalar initializer are a warning, not an error. */
+static void test_m20_scalar_braces(void)
+{
+    CcState *cc = make_cc();
+    const char *src =
+        "static int z1 = {{}};\n"
+        "static int z2 = {{5}};\n"
+        "static int z3 = {{{7}}};\n"
+        "static int z4 = { -3 };\n";
+    int64_t v;
+    int ok;
+
+    printf("[test] M20 nested braces around scalar initializers\n");
+    check(parse_ok(cc, "m20_braces.c", src),
+          "nested scalar braces are accepted");
+    check(strstr(g_diag, "braces around scalar initializer") != NULL,
+          "nested scalar braces warn");
+    {
+        Sym *z1 = cc_find_global(cc, "z1");
+        check(z1 && z1->init && z1->init->kind == INIT_LIST &&
+                  init_children(z1->init) == 0,
+              "{{}} zero-initializes a scalar");
+    }
+    v = global_int(cc, "z2", &ok);
+    check(ok && v == 5, "{{5}} initializes a scalar");
+    v = global_int(cc, "z3", &ok);
+    check(ok && v == 7, "{{{7}}} initializes a scalar");
+    v = global_int(cc, "z4", &ok);
+    check(ok && v == -3, "{-3} initializes a scalar");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(!parse_ok(cc, "m20_braces_bad.c", "int x = {1, 2};\n"),
+          "excess scalar initializers stay an error");
+    cc_free(cc);
+}
+
+/* Pointer targets that differ only in signedness warn (like -Wpointer-sign). */
+static void test_m20_pointer_signedness(void)
+{
+    CcState *cc = make_cc();
+    const char *src =
+        "static unsigned int *g_up;\n"
+        "static int *g_ip;\n"
+        "static unsigned char *g_ucp;\n"
+        "static char *g_cp;\n"
+        "static const int *g_cip;\n"
+        "static void take(int *p) { (void)p; }\n"
+        "static int *ret(void) { return g_up; }\n"
+        "static void body(void) {\n"
+        "    g_ip = g_up;\n"
+        "    g_cp = g_ucp;\n"
+        "    take(g_up);\n"
+        "    (void)(g_ip == g_up);\n"
+        "    (void)(1 ? g_ip : g_up);\n"
+        "    g_cip = g_ip;\n"
+        "}\n";
+
+    printf("[test] M20 pointer signedness diagnostics\n");
+    check(parse_ok(cc, "m20_ptrsign.c", src),
+          "signedness-only pointer mismatches are accepted");
+    check(strstr(g_diag, "pointer targets differ in signedness") != NULL,
+          "signedness-only pointer mismatch warns");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_ok(cc, "m20_ptrconst.c",
+                   "static int *p;\n"
+                   "static const int *cp;\n"
+                   "static volatile int *vp;\n"
+                   "static void f(void) { cp = p; vp = p; p = p + 0; }\n"),
+          "adding const/volatile qualifiers is silently accepted");
+    check(strstr(g_diag, "signedness") == NULL,
+          "qualification conversions do not warn");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(!parse_ok(cc, "m20_ptrbad1.c",
+                    "static double *d;\n"
+                    "static int *p;\n"
+                    "static void f(void) { p = d; }\n"),
+          "int * vs double * stays a hard error");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(!parse_ok(cc, "m20_ptrbad2.c",
+                    "static short *s;\n"
+                    "static int *p;\n"
+                    "static void f(void) { p = s; }\n"),
+          "int * vs short * stays a hard error");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(!parse_ok(cc, "m20_ptrbad3.c",
+                    "struct S { int a; };\n"
+                    "static struct S *s;\n"
+                    "static int *p;\n"
+                    "static void f(void) { p = s; }\n"),
+          "int * vs struct S * stays a hard error");
+    cc_free(cc);
+}
+
 int main(int argc, char **argv)
 {
     const char *dir = (argc > 1) ? argv[1] : ".";
@@ -7865,6 +8169,11 @@ int main(int argc, char **argv)
     test_m11a_lib();
     test_m11b_lib();
     test_m15a_n3220();
+    test_m20_bitfield_promotion();
+    test_m20_addr_const();
+    test_m20_empty_aggregate();
+    test_m20_scalar_braces();
+    test_m20_pointer_signedness();
     printf("\n%d checks, %d failure%s\n", g_checks, g_failures,
            g_failures == 1 ? "" : "s");
     if (g_failures == 0)

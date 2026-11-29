@@ -83,6 +83,10 @@ CSMITH_SHARE = 0.75
 ALU_OPS = ["add", "sub", "and", "or", "xor", "adc", "sbb"]
 SHIFT_OPS = ["shl", "shr", "sar", "rol", "ror"]
 CONDS = ["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "s", "ns"]
+# `bt`/`bts`/`btr`/`btc` only define CF; OF/SF/ZF/PF/AF are undefined
+# afterwards, so a `setl`/`setz`/`sets`/`seto` consumer would read garbage.
+# Every bit-test template must therefore use a CF-only condition.
+BIT_CONDS = ["c", "b", "nc", "ae"]
 ASM_KINDS = ["alu", "shift", "cl", "bit", "cmov", "bsx", "x87", "sib"]
 ASM_NL = "\\n\\t"
 
@@ -448,7 +452,7 @@ class CloudFuzzer:
 
         if kind == "bit":
             bit = rng.randrange(0, 32)
-            cc = rng.choice(CONDS)
+            cc = rng.choice(BIT_CONDS)
             if dialect == "att":
                 body = self.asm_text(dialect,
                                      [f"btl ${bit}, %1", f"set{cc} %0"])

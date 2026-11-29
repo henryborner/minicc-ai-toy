@@ -287,6 +287,12 @@ struct Type {
     Type *base;         /* pointer/array element, function return type */
     int array_len;      /* -1 = incomplete array */
     int bitint_width;   /* TY_BITINT: declared width N (ISO C23 6.2.5) */
+    /* ISO C 6.3.1.1(2) integer promotions need the declared width of a
+     * bit-field.  A bit-field member access expression carries a shallow
+     * clone of the declared type with this set to the member's width so
+     * `promote_int` can apply the "as restricted by the width" rule.
+     * 0 marks an ordinary (non-bit-field) type. */
+    int bitfield_width;
     /* C99 VLA bookkeeping (M7d).  `vla_len` is the run-time length expression
      * of this array dimension (NULL for a fixed-length outer array whose
      * element type is itself a VLA).  `vla_size_off` is the EBP-relative

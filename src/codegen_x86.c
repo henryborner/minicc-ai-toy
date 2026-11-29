@@ -839,6 +839,14 @@ static int promoted_unsigned(Type *t)
 {
     if (!t)
         return 0;
+    /* ISO C 6.3.1.1(2): a bit-field's promoted signedness depends on its
+     * declared width, not only on the declared type. */
+    if (t->bitfield_width > 0 && t->kind != TY_BITINT) {
+        int w = t->bitfield_width;
+        if (w > 32)
+            return t->is_unsigned ? 1 : 0;
+        return (w >= 32 && t->is_unsigned) ? 1 : 0;
+    }
     switch (t->kind) {
     case TY_BOOL:
     case TY_CHAR:
@@ -3759,6 +3767,19 @@ static int cg_addr_const(CgGen *g, Node *n, CgAddr *out)
     case ND_UN:
         if (n->op == OP_ADDR)
             return cg_addr_of_lvalue(g, n->lhs, out);
+        /* `(*p)[i]` / `(*fp)(...)`: dereferencing a pointer to an array or
+         * function yields an lvalue whose address is an address constant. */
+        if (n->op == OP_DEREF && n->type &&
+            (n->type->kind == TY_ARRAY || n->type->kind == TY_FUNC))
+            return cg_addr_of_lvalue(g, n, out);
+        return 0;
+
+    case ND_INDEX:
+        /* `&arr[i][j]` / `&g_715[0][7][6]`: a subobject index whose result
+         * type is still an array (or a function) is an address constant. */
+        if (n->type && (n->type->kind == TY_ARRAY ||
+                        n->type->kind == TY_FUNC))
+            return cg_addr_of_lvalue(g, n, out);
         return 0;
 
     case ND_BIN: {
@@ -3770,7 +3791,11 @@ static int cg_addr_const(CgGen *g, Node *n, CgAddr *out)
             if (!cg_eval_int_const(g, n->rhs, &v))
                 return 0;
             *out = a;
-            out->addend += (int)v * (n->scale > 0 ? n->scale : 1);
+            /* ISO C 6.5.6: `p - n` moves backwards by n elements. */
+            if (n->op == OP_SUB)
+                out->addend -= (int)v * (n->scale > 0 ? n->scale : 1);
+            else
+                out->addend += (int)v * (n->scale > 0 ? n->scale : 1);
             return 1;
         }
         if (n->op == OP_ADD && cg_addr_const(g, n->rhs, &a)) {
@@ -4063,7 +4088,10 @@ static void cg_layout_storage(CgGen *g, Sym *s, int *bss_off)
         align = s->explicit_align;
     if (align > 4096)
         align = 4096;
-    if (size <= 0) {
+    /* GNU C (and C23 6.7.2.1p8 for unnamed empty aggregates) accepts a
+     * complete zero-sized struct/union object.  Only genuinely incomplete
+     * types are rejected here. */
+    if (!s->type || !s->type->is_complete || size < 0) {
         cg_err(g, NULL, "symbol '%s' has incomplete type",
                s->name ? s->name : "?");
         return;
