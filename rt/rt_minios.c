@@ -249,6 +249,23 @@ int minios_new_console(void) {
     return sys_sys_ctl(5, 0, 0);
 }
 
+int minios_console_size(int *cols, int *rows) {
+    int packed = sys_sys_ctl(6, 0, 0);
+    if (packed < 0)
+        return -1;
+    if (cols)
+        *cols = (packed >> 16) & 0xFFFF;
+    if (rows)
+        *rows = packed & 0xFFFF;
+    return 0;
+}
+
+int minios_kdiag(const char *cmd) {
+    if (!cmd)
+        return -1;
+    return sys_sys_ctl(7, (uint32_t)(uintptr_t)cmd, 0);
+}
+
 int minios_spawn_ex(const struct minios_spawn_req *req) {
     if (!req)
         return -1;

@@ -106,6 +106,8 @@ struct minios_canvas_event {
 };
 #endif
 
+#define MINIOS_SPAWN_BG 1u
+
 #ifndef MINIOS_SPAWN_REQ_DEFINED
 #define MINIOS_SPAWN_REQ_DEFINED
 struct minios_spawn_req {
@@ -115,7 +117,7 @@ struct minios_spawn_req {
     int32_t console_id; /* -1 = inherit caller's console */
     int32_t pipe_in;    /* -1 = none, 0..3 = pipe id */
     int32_t pipe_out;   /* -1 = none, 0..3 = pipe id */
-    uint32_t flags;     /* reserved, 0 */
+    uint32_t flags;     /* bit 0 = MINIOS_SPAWN_BG */
 };
 #endif
 
@@ -145,6 +147,8 @@ void minios_halt(void);
 int minios_theme(int dark);
 int minios_open_win(int which);
 int minios_new_console(void);
+int minios_console_size(int *cols, int *rows);
+int minios_kdiag(const char *cmd);
 
 /* ---- Process spawning ---- */
 int minios_spawn(const char *name);
