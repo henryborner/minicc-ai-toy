@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
-"""MiniCC build driver.
+"""MiniCC build driver (standalone repository).
 
-`--rt-only` builds c/minicc/build/rt_blob.elf and rt_blob.bin from
-c/minicc/rt/, validates the UMP1 header, parses rt_blob.elf with `objdump -t`
-and generates c/minicc/gen/rt_embed.h (rt_blob[], RT_USER_BASE, rt_exports[]).
+`--rt-only` builds build/rt_blob.elf and rt_blob.bin from rt/, validates the
+UMP1 header, parses rt_blob.elf with `objdump -t` and generates
+gen/rt_embed.h (rt_blob[], RT_USER_BASE, rt_exports[]).
 
-`--test-frontend` (Milestone M3) compiles every c/minicc/src/*.c with both the
-host compiler and the freestanding i386 compiler using -Wall -Wextra -Werror,
-then builds and runs c/minicc/test_frontend.c.
+`--test-frontend` (Milestone M3) compiles every src/*.c with both the host
+compiler and the freestanding i386 compiler using -Wall -Wextra -Werror, then
+builds and runs test_frontend.c.
 
 `--host` (Milestone M4) regenerates rt_embed.h when needed, builds
-c/minicc/build/minicc_host.exe from all c/minicc/src/*.c and re-runs the
-freestanding i386 zero-warning gate.
+build/minicc_host(.exe) from all src/*.c and re-runs the freestanding i386
+zero-warning gate.
 
-Milestone M5 adds `--cc` / `--stage`: cross-compile c/minicc/rt/*.c together
-with c/minicc/src/*.c into the in-guest self-hosted compiler c/minicc/build/
-cc.bin (and optionally stage it to c/build/cc.bin).  Running the script with
-no action flags builds the runtime blob and CC.BIN.
+Milestone M5 adds `--cc` / `--stage`: cross-compile rt/*.c together with
+src/*.c into the in-guest self-hosted compiler build/cc.bin (and optionally
+stage it to build/cc_staged.bin).  Running the script with no action flags
+builds the runtime blob and CC.BIN.
+
+Milestone M19d makes the driver fully cross-platform: the same checkout builds
+on Windows (MSYS2) and on Linux (WSL Ubuntu, Google Colab).  Tools are located
+through $NASM / $CLANG / $LD_LLD / $OBJDUMP / $OBJCOPY, then PATH, then the
+usual MSYS2 and POSIX install directories; the host compiler is
+`minicc_host.exe` on Windows and `minicc_host` everywhere else.
 """
 from __future__ import annotations
 
@@ -36,9 +42,10 @@ EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 HOST_EXE_NAME = "minicc_host" + EXE_SUFFIX
 FRONTEND_EXE_NAME = "minicc_frontend_test" + EXE_SUFFIX
 
-ROOT = Path(__file__).resolve().parents[2]
-CDIR = ROOT / "c"
-MINICC = CDIR / "minicc"
+# Standalone layout: this script lives at the repository root, so every path
+# below resolves inside the checkout and needs no MiniOS tree.
+MINICC = Path(__file__).resolve().parent
+ROOT = MINICC
 RT = MINICC / "rt"
 RT_INCLUDE = RT / "include"
 BUILD = MINICC / "build"
@@ -55,7 +62,7 @@ RT_EMBED = GEN / "rt_embed.h"
 
 CC_ELF = BUILD / "cc.elf"
 CC_BIN = BUILD / "cc.bin"
-CC_STAGE = CDIR / "build" / "cc.bin"
+CC_STAGE = BUILD / "cc_staged.bin"
 
 FRONTEND_SOURCES = [
     "builtin_inc.c",
@@ -342,8 +349,8 @@ PUBLIC_FUNCTIONS = [
 ]
 
 # M20: symbols exported by the `--slim` runtime profile.  Keep this list in
-# sync with c/minicc/rt/rt_slim_libc.c; --undefined keeps every entry alive
-# through --gc-sections.
+# sync with rt/rt_slim_libc.c; --undefined keeps every entry alive through
+# --gc-sections.
 SLIM_PUBLIC_FUNCTIONS = [
     # rt_malloc.c
     "malloc", "calloc", "realloc", "free",
@@ -509,7 +516,7 @@ def run(args: list[str]) -> None:
 
 
 def compiler_sources() -> list[Path]:
-    """Every c/minicc/src/*.c file, with required backends verified present."""
+    """Every src/*.c file, with required backends verified present."""
     sources = sorted(SRC.glob("*.c"))
     missing = [name for name in CODEGEN_SOURCES
                if not (SRC / name).exists()]
@@ -520,7 +527,7 @@ def compiler_sources() -> list[Path]:
 
 
 def runtime_c_sources() -> list[Path]:
-    """Registered full-runtime c/minicc/rt/*.c sources (RT_SRCS only).
+    """Registered full-runtime rt/*.c sources (RT_SRCS only).
 
     M20: this is deliberately explicit instead of globbing the directory so
     rt_slim_libc.c can never leak into rt_blob.bin / CC.BIN, where it would
@@ -535,7 +542,7 @@ def runtime_c_sources() -> list[Path]:
 
 
 def slim_runtime_c_sources() -> list[Path]:
-    """Registered c/minicc/rt/*.c sources for the `--slim` runtime."""
+    """Registered rt/*.c sources for the `--slim` runtime."""
     listed = [RT / name for name in RT_SLIM_SRCS]
     missing = [str(p.relative_to(ROOT)) for p in listed if not p.exists()]
     if missing:
@@ -728,9 +735,11 @@ def build_slim_blob(nasm: str, clang: str, ld: str, objdump: str,
     elif len(raw) < image_size:
         raw += bytes(image_size - len(raw))
     if bss_size != 0:
-        raise SystemExit(f"[minicc] rt_slim_blob must have zero BSS, got {bss_size}")
+        raise SystemExit(
+            f"[minicc] rt_slim_blob must have zero BSS, got {bss_size}")
     if ro_size != 0:
-        raise SystemExit(f"[minicc] rt_slim_blob ro_size must be 0, got {ro_size}")
+        raise SystemExit(
+            f"[minicc] rt_slim_blob ro_size must be 0, got {ro_size}")
     if magic != RT_MAGIC:
         raise SystemExit(f"[minicc] slim: bad rt_magic 0x{magic:08x}")
     if entry_off < 32 or entry_off >= image_size:
@@ -761,7 +770,7 @@ def build_slim_blob(nasm: str, clang: str, ld: str, objdump: str,
 
 
 def ensure_runtime() -> None:
-    """Make sure c/minicc/build/rt_blob.bin and gen/rt_embed.h are current."""
+    """Make sure build/rt_blob.bin and gen/rt_embed.h are current."""
     if runtime_is_stale():
         print("[minicc] runtime blob/rt_embed.h stale or missing; rebuilding")
         size, count = build_runtime()
@@ -861,7 +870,7 @@ def build_cc(stage_to_c_build: bool = False) -> Path:
 def write_embed(exports: list[tuple[str, int]], blob: bytes,
                 slim_exports: list[tuple[str, int]], slim_blob: bytes) -> None:
     lines: list[str] = []
-    lines.append("/* Auto-generated by c/minicc/build_minicc.py --rt-only. */")
+    lines.append("/* Auto-generated by build_minicc.py --rt-only. */")
     lines.append("/* 100% original MIT runtime; do not edit by hand. */")
     lines.append("#ifndef MINICC_RT_EMBED_H")
     lines.append("#define MINICC_RT_EMBED_H")
@@ -1079,13 +1088,13 @@ def main() -> int:
     parser.add_argument("--test-frontend", action="store_true",
                         help="dual-compiler M3 frontend checks and host test suite")
     parser.add_argument("--host", action="store_true",
-                        help="build c/minicc/build/minicc_host.exe (M4)")
+                        help="build build/minicc_host.exe (M4)")
     parser.add_argument("--cc", action="store_true",
                         help="cross-compile the in-guest compiler (M5)")
     parser.add_argument("--stage", action="store_true",
-                        help="build CC.BIN and copy it to c/build/cc.bin")
+                        help="build CC.BIN and copy it to build/cc_staged.bin")
     parser.add_argument("--clean", action="store_true",
-                        help="remove c/minicc/build and c/minicc/gen first")
+                        help="remove build/ and gen/ first")
     args = parser.parse_args()
 
     if args.clean:
