@@ -173,3 +173,116 @@ void minios_canvas_size(int *w, int *h) {
     if (h)
         *h = (int)(packed & 0xFFFFu);
 }
+
+void minios_screen_size(int *w, int *h) {
+    uint32_t packed = (uint32_t)sys_canvas_ctl(3, NULL);
+    if (w)
+        *w = (int)(packed >> 16);
+    if (h)
+        *h = (int)(packed & 0xFFFFu);
+}
+
+void minios_canvas_blit(int x, int y, int w, int h, const uint8_t *pixels) {
+    struct minios_canvas_cmd cmd;
+    if (!pixels || w <= 0 || h <= 0)
+        return;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.op = 7;
+    cmd.x = (uint32_t)x;
+    cmd.y = (uint32_t)y;
+    cmd.w = (uint32_t)w;
+    cmd.h = (uint32_t)h;
+    cmd.text = (const char *)pixels;
+    cmd.len = (uint32_t)w * (uint32_t)h;
+    rt_canvas_cmd(&cmd);
+}
+
+int minios_canvas_capture(int on) {
+    return sys_canvas_ctl(8, (const char *)(uintptr_t)(on ? 1u : 0u));
+}
+
+void minios_yield(void) {
+    sys_yield();
+}
+
+uint32_t minios_abi_version(void) {
+    return (uint32_t)sys_sys_ctl(0, 0, 0);
+}
+
+int minios_getpid(void) {
+    return sys_proc_ctl(3, 0, 0);
+}
+
+int minios_get_console(void) {
+    return sys_proc_ctl(4, 0, 0);
+}
+
+int minios_kill(int pid) {
+    return sys_proc_ctl(0, (uint32_t)pid, 0);
+}
+
+int minios_stop(int pid) {
+    return sys_proc_ctl(1, (uint32_t)pid, 0);
+}
+
+int minios_cont(int pid) {
+    return sys_proc_ctl(2, (uint32_t)pid, 0);
+}
+
+void minios_reboot(void) {
+    (void)sys_sys_ctl(1, 0, 0);
+}
+
+void minios_halt(void) {
+    (void)sys_sys_ctl(2, 0, 0);
+}
+
+int minios_theme(int dark) {
+    return sys_sys_ctl(3, (uint32_t)dark, 0);
+}
+
+int minios_open_win(int which) {
+    return sys_sys_ctl(4, (uint32_t)which, 0);
+}
+
+int minios_new_console(void) {
+    return sys_sys_ctl(5, 0, 0);
+}
+
+int minios_spawn_ex(const struct minios_spawn_req *req) {
+    if (!req)
+        return -1;
+    return sys_spawn_ex(req);
+}
+
+int minios_stat(const char *name, struct minios_stat *st) {
+    if (!name || !st)
+        return -1;
+    return sys_stat_file(name, st);
+}
+
+int minios_readdir(uint32_t index, struct minios_dirent *de) {
+    if (!de)
+        return 0;
+    return sys_readdir_idx(index, de);
+}
+
+int minios_sysinfo(struct minios_sysinfo *si) {
+    if (!si)
+        return -1;
+    return sys_sysinfo(si);
+}
+
+int minios_task_list(struct minios_taskinfo *out, uint32_t max) {
+    if (!out || max == 0)
+        return 0;
+    return sys_task_info(out, max);
+}
+
+int minios_pipe(int op, int id, void *buf, uint32_t len) {
+    return sys_pipe(op, id, buf, len);
+}
+
+int minios_poll_ctrl_c(void) {
+    return sys_poll_ctrl_c();
+}

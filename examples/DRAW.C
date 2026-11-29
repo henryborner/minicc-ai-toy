@@ -20,12 +20,12 @@ int main(void)
         ok = 0;
 
     minios_canvas_batch(1);
-    minios_canvas_clear(0x00101820u);
-    minios_canvas_rect(2, 2, 60, 40, 0x00C03030u);
-    minios_canvas_line(4, 4, 100, 60, 0x0030C030u);
-    minios_canvas_line(4, 60, 100, 4, 0x003030C0u);
-    minios_canvas_circle(70, 32, 20, 0x00E0C040u, 0);
-    minios_canvas_text(6, 70, "MiniCC DRAW", 0x00FFFFFFu);
+    minios_canvas_clear(minios_rgb(16, 24, 32));
+    minios_canvas_rect(2, 2, 60, 40, minios_rgb(192, 48, 48));
+    minios_canvas_line(4, 4, 100, 60, minios_rgb(48, 192, 48));
+    minios_canvas_line(4, 60, 100, 4, minios_rgb(48, 48, 192));
+    minios_canvas_circle(70, 32, 20, minios_rgb(224, 192, 64), 0);
+    minios_canvas_text(6, 70, "MiniCC DRAW", minios_rgb(255, 255, 255));
     minios_canvas_batch(0);
     minios_canvas_present();
 

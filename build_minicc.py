@@ -265,6 +265,13 @@ PUBLIC_FUNCTIONS = [
     "minios_canvas_box", "minios_canvas_circle", "minios_canvas_text",
     "minios_canvas_batch", "minios_canvas_present", "minios_canvas_event",
     "minios_canvas_size",
+    "minios_yield", "minios_abi_version", "minios_getpid",
+    "minios_get_console", "minios_kill", "minios_stop", "minios_cont",
+    "minios_reboot", "minios_halt", "minios_theme", "minios_open_win",
+    "minios_new_console", "minios_spawn_ex", "minios_stat",
+    "minios_readdir", "minios_sysinfo", "minios_task_list", "minios_pipe",
+    "minios_poll_ctrl_c", "minios_canvas_blit", "minios_canvas_capture",
+    "minios_screen_size",
     # rt_math.c - x87 hardware libm subset (M6f)
     "fabs", "fabsf", "copysign", "copysignf",
     "sqrt", "sqrtf",
@@ -379,6 +386,13 @@ SLIM_PUBLIC_FUNCTIONS = [
     "minios_canvas_box", "minios_canvas_circle", "minios_canvas_text",
     "minios_canvas_batch", "minios_canvas_present", "minios_canvas_event",
     "minios_canvas_size",
+    "minios_yield", "minios_abi_version", "minios_getpid",
+    "minios_get_console", "minios_kill", "minios_stop", "minios_cont",
+    "minios_reboot", "minios_halt", "minios_theme", "minios_open_win",
+    "minios_new_console", "minios_spawn_ex", "minios_stat",
+    "minios_readdir", "minios_sysinfo", "minios_task_list", "minios_pipe",
+    "minios_poll_ctrl_c", "minios_canvas_blit", "minios_canvas_capture",
+    "minios_screen_size",
 ]
 
 RT_CFLAGS = [
@@ -973,6 +987,33 @@ def run_host_build() -> int:
     return 0
 
 
+def host_is_stale() -> bool:
+    """True when minicc_host is missing or older than the compiler sources."""
+    exe = BUILD / HOST_EXE_NAME
+    if not exe.exists():
+        return True
+    newest = 0.0
+    paths = list(SRC.glob("*.c")) + list(SRC.glob("*.h")) + [RT_EMBED]
+    for path in paths:
+        try:
+            newest = max(newest, path.stat().st_mtime)
+        except OSError:
+            pass
+    return exe.stat().st_mtime < newest
+
+
+def build_host(force: bool = False) -> Path:
+    """M4/M19d: return (building when needed) the host MiniCC executable."""
+    exe = BUILD / HOST_EXE_NAME
+    if not force and not host_is_stale():
+        print(f"[minicc] {HOST_EXE_NAME} is up to date")
+        return exe
+    run_host_build()
+    if not exe.exists():
+        raise SystemExit(f"[minicc] host build did not produce {exe}")
+    return exe
+
+
 def run_frontend_tests() -> int:
     """Milestone M3: dual-compiler warning gate + host frontend test suite."""
     clang = find_tool(["clang"], CLANG_PATHS)
@@ -1064,7 +1105,8 @@ def main() -> int:
         return run_frontend_tests()
 
     if args.host:
-        return run_host_build()
+        build_host(force=True)
+        return 0
 
     if args.cc or args.stage:
         build_cc(stage_to_c_build=args.stage)

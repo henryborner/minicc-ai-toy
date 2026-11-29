@@ -45,12 +45,24 @@
 #define SYS_SIGNAL       34
 #define SYS_FDC_TEST     35
 #define SYS_FDC_LOCK_TEST 36
+#define SYS_PROC_CTL     37
+#define SYS_SYS_CTL      38
+#define SYS_SPAWN_EX     39
+
+#define MINIOS_PIPE_RESET       0
+#define MINIOS_PIPE_WRITE       1
+#define MINIOS_PIPE_READ        2
+#define MINIOS_PIPE_CLOSE       3
+#define MINIOS_PIPE_CLOSE_WRITE 3
+#define MINIOS_PIPE_CLOSE_READ  4
 
 #define MINIOS_O_CREAT   1u
 #define MINIOS_O_TRUNC   2u
 #define MINIOS_O_WRITE   4u
 #define MINIOS_O_APPEND  8u
 
+#ifndef MINIOS_TASKINFO_DEFINED
+#define MINIOS_TASKINFO_DEFINED
 struct minios_taskinfo {
     uint32_t pid;
     uint32_t state;
@@ -58,22 +70,45 @@ struct minios_taskinfo {
     uint32_t console;
     char name[16];
 };
+#endif
 
+#ifndef MINIOS_STAT_DEFINED
+#define MINIOS_STAT_DEFINED
 struct minios_stat {
     uint32_t size;
     uint32_t kind; /* 1 = MiniFS, 2 = RAMFS */
 };
+#endif
 
+#ifndef MINIOS_DIRENT_DEFINED
+#define MINIOS_DIRENT_DEFINED
 struct minios_dirent {
     char name[16];
     uint32_t size;
     uint32_t kind;
 };
+#endif
 
+#ifndef MINIOS_SYSINFO_DEFINED
+#define MINIOS_SYSINFO_DEFINED
 struct minios_sysinfo {
     uint32_t ticks, uptime_s, free_frames, total_frames;
     uint32_t heap_used, tasks, last_module_ticks;
 };
+#endif
+
+#ifndef MINIOS_SPAWN_REQ_DEFINED
+#define MINIOS_SPAWN_REQ_DEFINED
+struct minios_spawn_req {
+    const char *name;
+    const char **argv;
+    uint32_t argc;
+    int32_t console_id; /* -1 = inherit caller's console */
+    int32_t pipe_in;    /* -1 = none, 0..3 = pipe id */
+    int32_t pipe_out;   /* -1 = none, 0..3 = pipe id */
+    uint32_t flags;     /* reserved, 0 */
+};
+#endif
 
 struct minios_canvas_cmd {
     uint32_t op;
@@ -274,6 +309,18 @@ static inline int sys_pipe(int op, int id, void *buf, uint32_t len) {
 
 static inline int sys_signal(unsigned op, uint32_t mask) {
     return (int)(int32_t)minios_syscall2(SYS_SIGNAL, op, mask);
+}
+
+static inline int sys_proc_ctl(uint32_t op, uint32_t arg1, uint32_t arg2) {
+    return (int)(int32_t)minios_syscall3(SYS_PROC_CTL, op, arg1, arg2);
+}
+
+static inline int sys_sys_ctl(uint32_t op, uint32_t arg1, uint32_t arg2) {
+    return (int)(int32_t)minios_syscall3(SYS_SYS_CTL, op, arg1, arg2);
+}
+
+static inline int sys_spawn_ex(const struct minios_spawn_req *req) {
+    return (int)(int32_t)minios_syscall1(SYS_SPAWN_EX, (uint32_t)req);
 }
 
 #endif /* MINICC_RT_SYSCALL_H */

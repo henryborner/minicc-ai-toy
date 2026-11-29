@@ -60,8 +60,11 @@ typedef struct CgOutput {
     int bss_align;      /* maximum global/static .bss object alignment (M17a) */
     unsigned int image_size;
     unsigned obj_mode : 1;  /* M17a: emit an ELF32 ET_REL object, not UMP1 */
+    unsigned mex_mode : 1;  /* Phase 2A: wrap the UMP1 payload in MEX1 */
+    unsigned mex_gui : 1;   /* Phase 2A: MEX_FLAG_GUI instead of CLI */
     int opt_level;          /* M18: 0 = exact unoptimized output, 1 = -O1 */
     int asm_intel;          /* M19a: -masm=intel (1) / AT&T (0) */
+    char mex_name[16];      /* Phase 2A: optional MEX1 app_name */
     CgFixup *fixups;
     CgSymLoc *syms;
     /* M13c: O(1) Sym -> CgSymLoc index (open addressing, power-of-two size).

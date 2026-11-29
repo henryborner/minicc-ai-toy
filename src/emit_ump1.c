@@ -33,6 +33,54 @@ static void write_u16(unsigned char *p, unsigned int v)
     p[1] = (unsigned char)((v >> 8) & 0xFFu);
 }
 
+static unsigned int read_u32(const unsigned char *p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static unsigned int adler32_bytes(const unsigned char *p, unsigned int n)
+{
+    unsigned int s1 = 1, s2 = 0;
+    unsigned int i;
+
+    for (i = 0; i < n; i++) {
+        s1 = (s1 + p[i]) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    return (s2 << 16) | s1;
+}
+
+/* Phase 2A MEX1 header constants (kept in sync with kernel.c). */
+#define MEX_FLAG_CLI   0x00000001u
+#define MEX_FLAG_GUI   0x00000002u
+#define MEX_FLAG_SLIM  0x00000004u
+
+static void mex_app_name(const char *path, const char *explicit_name,
+                         char out[16])
+{
+    const char *base = path;
+    const char *p;
+    int n = 0;
+
+    for (p = path; p && *p; p++) {
+        if (*p == '/' || *p == '\\')
+            base = p + 1;
+    }
+    while (n < 15) {
+        char c = 0;
+        if (explicit_name && explicit_name[0])
+            c = explicit_name[n];
+        else if (base && base[n] && base[n] != '.')
+            c = base[n];
+        if (!c)
+            break;
+        out[n++] = c;
+    }
+    while (n < 16)
+        out[n++] = 0;
+}
+
 static void emit_error(CcState *cc, const char *msg)
 {
     cc_error(cc, "<minicc>", 1, 1, "%s", msg);
@@ -123,6 +171,8 @@ int cg_emit_ump1(CcState *cc, CgOutput *out, const char *path, int allow_large)
     int sec_align;
     Sym *main_sym;
     CgSymLoc *main_loc;
+    unsigned char mexhdr[64];
+    char mexapp[16];
     FILE *fp;
     int rc = -1;
 
@@ -240,9 +290,40 @@ int cg_emit_ump1(CcState *cc, CgOutput *out, const char *path, int allow_large)
     write_u32((unsigned char *)img.data + 24, user_main);
     out->image_size = image_size;
 
+    memset(mexhdr, 0, sizeof(mexhdr));
+    if (out->mex_mode) {
+        /* The 64-byte MEX1 header is prepended to the exact UMP1 payload.
+         * Its entry_offset is read from the payload's own UMP1 header, so the
+         * shared rt_blob.bin / rt_slim_blob.bin need no relinking. */
+        unsigned int entry_off =
+            read_u32((const unsigned char *)img.data + 4);
+        unsigned int flags = out->mex_gui ? MEX_FLAG_GUI : MEX_FLAG_CLI;
+        if (rt_is_slim())
+            flags |= MEX_FLAG_SLIM;
+        memcpy(mexhdr, "MEX1", 4);
+        write_u16(mexhdr + 4, 1);       /* abi_ver */
+        write_u16(mexhdr + 6, 64);      /* header_size */
+        write_u32(mexhdr + 8, flags);
+        write_u32(mexhdr + 12, entry_off);
+        write_u32(mexhdr + 16, image_size);
+        write_u32(mexhdr + 20, bss_size);
+        write_u32(mexhdr + 24, 0x00100000u); /* heap hint */
+        write_u32(mexhdr + 28, 0u);          /* ro_size */
+        mex_app_name(path, out->mex_name, mexapp);
+        memcpy(mexhdr + 32, mexapp, 16);
+        write_u32(mexhdr + 48,
+                  adler32_bytes((const unsigned char *)img.data, image_size));
+    }
+
     fp = fopen(path, "wb");
     if (!fp) {
         emit_error(cc, "cannot create output file");
+        goto done;
+    }
+    if (out->mex_mode &&
+        fwrite(mexhdr, 1, sizeof(mexhdr), fp) != sizeof(mexhdr)) {
+        fclose(fp);
+        emit_error(cc, "short write while creating MEX1 header");
         goto done;
     }
     if (image_size > 0 &&

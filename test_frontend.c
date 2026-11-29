@@ -8116,6 +8116,225 @@ static void test_m20_pointer_signedness(void)
     cc_free(cc);
 }
 
+static unsigned char *p2a_read_file(const char *path, long *out_len)
+{
+    FILE *fp = fopen(path, "rb");
+    unsigned char *buf;
+    long n;
+
+    if (out_len)
+        *out_len = 0;
+    if (!fp)
+        return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    n = ftell(fp);
+    if (n < 0) {
+        fclose(fp);
+        return NULL;
+    }
+    rewind(fp);
+    buf = (unsigned char *)malloc((size_t)n);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    if (n > 0 && fread(buf, 1, (size_t)n, fp) != (size_t)n) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    if (out_len)
+        *out_len = n;
+    return buf;
+}
+
+static unsigned int p2a_adler(const unsigned char *p, long n)
+{
+    unsigned int s1 = 1, s2 = 0;
+    long i;
+
+    for (i = 0; i < n; i++) {
+        s1 = (s1 + p[i]) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    return (s2 << 16) | s1;
+}
+
+static unsigned int p2a_u32(const unsigned char *p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static void test_phase2a_mex(const char *dir)
+{
+    CcState *cc;
+    CgOutput out;
+    char path[512];
+    const char *src =
+        "#include <minios.h>\n"
+        "int main(void) { return (int)minios_gray(64); }\n";
+    unsigned char *buf;
+    long n;
+    unsigned int flags;
+    unsigned int image;
+
+    printf("[test] Phase 2A MEX1 emitter\n");
+    rt_set_slim(0);
+    cc = make_cc();
+    check(parse_ok(cc, "p2a_mex.c", src), "MEX1 source parses");
+    cg_output_init(&out, cc);
+    out.opt_level = 1;
+    check(cg_generate(cc, &out) == 0 && cc_error_count(cc) == 0,
+          "MEX1 source code-generates");
+    out.mex_mode = 1u;
+    out.mex_gui = 1u;
+    memcpy(out.mex_name, "P2ATEST", 7);
+    out.mex_name[7] = '\0';
+    snprintf(path, sizeof(path), "%s/p2a_test.MEX", dir);
+    check(cg_emit_ump1(cc, &out, path, 0) == 0, "MEX1 emission succeeds");
+    check(out.image_size > 32, "MEX1 payload image is nonzero");
+
+    buf = p2a_read_file(path, &n);
+    check(buf != NULL && n > 64, "MEX1 output is readable");
+    if (buf) {
+        check(n == (long)out.image_size + 64,
+              "MEX1 file is exactly 64-byte header + payload");
+        check(memcmp(buf, "MEX1", 4) == 0, "MEX1 magic");
+        check((buf[4] | (buf[5] << 8)) == 1, "MEX1 abi_ver is 1");
+        check((buf[6] | (buf[7] << 8)) == 64, "MEX1 header_size is 64");
+        flags = p2a_u32(buf + 8);
+        check(flags == 0x2u, "MEX1 GUI flag on the full runtime");
+        check(p2a_u32(buf + 12) == 0x20u, "MEX1 entry_offset is 0x20");
+        image = p2a_u32(buf + 16);
+        check(image == out.image_size, "MEX1 image_size matches payload");
+        check(p2a_u32(buf + 24) == 0x00100000u, "MEX1 heap hint is 1 MiB");
+        check(p2a_u32(buf + 28) == 0u, "MEX1 ro_size is 0");
+        check(memcmp(buf + 32, "P2ATEST", 7) == 0 &&
+                  buf[32 + 7] == 0,
+              "MEX1 app_name from --mex-name");
+        check(memcmp(buf + 64, "UMP1", 4) == 0,
+              "MEX1 payload is the exact UMP1 image");
+        check(p2a_u32(buf + 48) == p2a_adler(buf + 64, (long)image),
+              "MEX1 Adler-32 covers the payload");
+        free(buf);
+    }
+    cg_output_free(&out);
+    cc_free(cc);
+
+    /* Slim runtime + CLI flag. */
+    rt_set_slim(1);
+    cc = make_cc();
+    check(parse_ok(cc, "p2a_slim.c", src), "slim MEX1 source parses");
+    cg_output_init(&out, cc);
+    out.opt_level = 1;
+    check(cg_generate(cc, &out) == 0 && cc_error_count(cc) == 0,
+          "slim MEX1 source code-generates");
+    out.mex_mode = 1u;
+    out.mex_gui = 0u;
+    snprintf(path, sizeof(path), "%s/p2a_slim.MEX", dir);
+    check(cg_emit_ump1(cc, &out, path, 0) == 0,
+          "slim MEX1 emission succeeds");
+    buf = p2a_read_file(path, &n);
+    if (buf) {
+        flags = p2a_u32(buf + 8);
+        check((flags & 0x4u) != 0, "slim MEX1 sets MEX_FLAG_SLIM");
+        check((flags & 0x1u) != 0, "CLI MEX1 sets MEX_FLAG_CLI");
+        check((flags & 0x2u) == 0, "CLI MEX1 clears MEX_FLAG_GUI");
+        check(memcmp(buf + 64, "UMP1", 4) == 0,
+              "slim MEX1 payload is a UMP1 image");
+        free(buf);
+    }
+    cg_output_free(&out);
+    cc_free(cc);
+    rt_set_slim(0);
+}
+
+static void test_phase2a_sdk(void)
+{
+    static const char *const names[] = {
+        "minios_yield", "minios_abi_version", "minios_getpid",
+        "minios_get_console", "minios_kill", "minios_stop", "minios_cont",
+        "minios_reboot", "minios_halt", "minios_theme", "minios_open_win",
+        "minios_new_console", "minios_spawn_ex", "minios_stat",
+        "minios_readdir", "minios_sysinfo", "minios_task_list",
+        "minios_pipe", "minios_poll_ctrl_c", "minios_canvas_blit",
+        "minios_canvas_capture", "minios_screen_size"
+    };
+    const char *src =
+        "#include <minios.h>\n"
+        "int p2a_use(void) {\n"
+        "    struct minios_stat st;\n"
+        "    struct minios_dirent de;\n"
+        "    struct minios_sysinfo si;\n"
+        "    struct minios_taskinfo ti;\n"
+        "    struct minios_canvas_event ev;\n"
+        "    struct minios_spawn_req req;\n"
+        "    int w = 0, h = 0, n = 0;\n"
+        "    n += minios_stat(\"X\", &st);\n"
+        "    n += minios_readdir(0, &de);\n"
+        "    n += minios_sysinfo(&si);\n"
+        "    n += minios_task_list(&ti, 1);\n"
+        "    n += minios_theme(1);\n"
+        "    n += minios_open_win(0);\n"
+        "    n += minios_new_console();\n"
+        "    n += (int)minios_abi_version();\n"
+        "    n += minios_getpid();\n"
+        "    n += minios_get_console();\n"
+        "    n += minios_kill(-1);\n"
+        "    n += minios_stop(-1);\n"
+        "    n += minios_cont(-1);\n"
+        "    minios_yield();\n"
+        "    minios_canvas_blit(0, 0, 1, 1, (const uint8_t *)\"x\");\n"
+        "    n += minios_canvas_capture(0);\n"
+        "    minios_screen_size(&w, &h);\n"
+        "    n += minios_pipe(MINIOS_PIPE_WRITE, 0, \"x\", 1);\n"
+        "    n += minios_poll_ctrl_c();\n"
+        "    req.name = \"X\";\n"
+        "    req.argv = 0;\n"
+        "    req.argc = 0;\n"
+        "    req.console_id = -1;\n"
+        "    req.pipe_in = -1;\n"
+        "    req.pipe_out = -1;\n"
+        "    req.flags = 0;\n"
+        "    n += minios_spawn_ex(&req);\n"
+        "    n += (int)minios_rgb(1, 2, 3) + (int)minios_gray(128);\n"
+        "    n += MINIOS_EV_KEY + MINIOS_KEY_UP + MINIOS_COL_WHITE;\n"
+        "    return n + w + h + _Generic(ev.type, uint32_t: 1, default: 0);\n"
+        "}\n";
+    CcState *cc;
+    int mode;
+
+    printf("[test] Phase 2A <minios.h> SDK exports\n");
+    for (mode = 0; mode < 2; mode++) {
+        unsigned int i;
+        rt_set_slim(mode);
+        for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s%s runtime exports %s",
+                     mode ? "slim" : "full", "", names[i]);
+            check(rt_find_export(names[i]) != 0, msg);
+        }
+        cc = make_cc();
+        check(parse_ok(cc, mode ? "p2a_sdk_slim.c" : "p2a_sdk_full.c", src),
+              "complete <minios.h> SDK parses");
+        check(cc_find_global(cc, "p2a_use") &&
+                  cc_find_global(cc, "p2a_use")->is_defined,
+              "SDK consumer function is defined");
+        check(cc_find_global(cc, "minios_abi_version") &&
+                  cc_find_global(cc, "minios_abi_version")->is_rt,
+              "SDK call binds to the runtime export table");
+        check(cc_find_global(cc, "MINIOS_EV_KEY") == NULL,
+              "SDK constants are macros, not symbols");
+        cc_free(cc);
+    }
+    rt_set_slim(0);
+}
+
 static void test_slim_runtime(void)
 {
     printf("[test] --slim runtime profile\n");
@@ -8224,6 +8443,8 @@ int main(int argc, char **argv)
     test_m20_scalar_braces();
     test_m20_pointer_signedness();
     test_slim_runtime();
+    test_phase2a_sdk();
+    test_phase2a_mex(dir);
     printf("\n%d checks, %d failure%s\n", g_checks, g_failures,
            g_failures == 1 ? "" : "s");
     if (g_failures == 0)

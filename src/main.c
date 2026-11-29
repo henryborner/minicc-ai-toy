@@ -24,14 +24,32 @@ extern int minios_wait(int pid, int nohang);
 static void usage(void)
 {
     printf("usage: cc [-I dir] [-D NAME[=VAL]] [-masm=att|intel] "
-           "[-c] [-O0|-O1|-Os] [--slim] [-o OUT.BIN] "
-           "FILE1.C [FILE2.C ...]\n");
+           "[-c] [-O0|-O1|-Os] [--slim] [--mex|--mex-gui] "
+           "[-o OUT.BIN] FILE1.C [FILE2.C ...]\n");
     printf("       cc [-I dir] [-D NAME[=VAL]] -run FILE.C [args...]\n");
     printf("       cc ... --allow-large-image FILE1.C ...\n");
     printf("       FILE may be .c, .s (raw assembly) or .S (preprocessed "
            "assembly)\n");
     printf("       --slim links the compact integer/string runtime "
            "(--slim / -mslim)\n");
+    printf("       --mex / --mex-gui emit the MEX1 executable format "
+           "(-o *.MEX implies --mex)\n");
+    printf("       --mex-name NAME sets the MEX1 application name\n");
+}
+
+/* Phase 2A: -o *.MEX (case-insensitive) auto-selects MEX1 output. */
+static int has_mex_ext(const char *path)
+{
+    size_t n;
+
+    if (!path)
+        return 0;
+    n = strlen(path);
+    if (n < 4 || path[n - 4] != '.')
+        return 0;
+    return (path[n - 3] == 'M' || path[n - 3] == 'm') &&
+           (path[n - 2] == 'E' || path[n - 2] == 'e') &&
+           (path[n - 1] == 'X' || path[n - 1] == 'x');
 }
 
 /* M19a: exact `.s` / `.S` recognition (case matters on every host). */
@@ -150,6 +168,10 @@ int main(int argc, char **argv)
     int obj_mode = 0;
     int opt_level = 0;
     int slim_mode = 0;
+    int mex_mode = 0;
+    int mex_gui = 0;
+    char mex_name[16];
+    mex_name[0] = '\0';
 #ifdef MINICC_GUEST
     /* M11c `cc -run FILE.C [args...]` state. */
     const char *run_src = NULL;
@@ -240,6 +262,25 @@ int main(int argc, char **argv)
             slim_mode = 1;
             continue;
         }
+        if (strcmp(a, "--mex") == 0) {
+            mex_mode = 1;
+            continue;
+        }
+        if (strcmp(a, "--mex-gui") == 0) {
+            mex_mode = 1;
+            mex_gui = 1;
+            continue;
+        }
+        if (strcmp(a, "--mex-name") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "cc: --mex-name needs a name\n");
+                rc = 2;
+                goto done;
+            }
+            strncpy(mex_name, argv[i], sizeof(mex_name) - 1);
+            mex_name[sizeof(mex_name) - 1] = '\0';
+            continue;
+        }
         if (strcmp(a, "-masm=intel") == 0) {
             cc->asm_intel = 1;
             continue;
@@ -320,6 +361,9 @@ int main(int argc, char **argv)
     }
 #endif
 
+    if (has_mex_ext(output))
+        mex_mode = 1;
+
     if (nsource == 0) {
         usage();
         rc = 2;
@@ -327,7 +371,8 @@ int main(int argc, char **argv)
     }
     if (!output) {
         make_default_output(sources[0], default_out, (int)sizeof(default_out),
-                            obj_mode ? ".o" : ".BIN");
+                            obj_mode ? ".o" :
+                            (mex_mode ? ".MEX" : ".BIN"));
         output = default_out;
     }
 
@@ -359,6 +404,10 @@ int main(int argc, char **argv)
     out.obj_mode = obj_mode ? 1u : 0u;
     out.opt_level = opt_level;
     out.asm_intel = cc->asm_intel;
+    out.mex_mode = mex_mode ? 1u : 0u;
+    out.mex_gui = mex_gui ? 1u : 0u;
+    for (i = 0; i < 16; i++)
+        out.mex_name[i] = mex_name[i];
     if (cg_generate(cc, &out) != 0 || cc_error_count(cc) > 0) {
         fprintf(stderr, "cc: code generation failed; no output written\n");
         cg_output_free(&out);

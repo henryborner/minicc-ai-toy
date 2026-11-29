@@ -9,9 +9,10 @@
 
 MiniCC is a 13-file, C11-clean, freestanding-buildable, self-hosting **ISO/IEC 9899:2024 (C23)** compiler for 32-bit x86.
 
-It produces two kinds of output:
+It produces three kinds of output:
 
 - **`UMP1` Ring-3 executables** for [MiniOS 2.0](https://github.com/henryborner/minios-ai-toy), loaded at virtual base `0x400000`.
+- **`MEX1` applications** (`--mex` / `--mex-gui`, or any `-o *.MEX`), a 64-byte-header MiniOS executable that wraps the same `UMP1` runtime image and can be transparently `UMPZ`-compressed.
 - **System V `ELF32-i386` relocatable objects** (`-c`), suitable for linking with a normal toolchain.
 
 Code generation is `-O0` plus a zero-IR `-O1` / `-Os` mode that rewrites the AST in place — no SSA, no intermediate representation, no optimization pipeline.
@@ -26,7 +27,7 @@ Assembly input is handled by a single table-driven encoder that speaks **both AT
 | Host implementation | C11, `-Wall -Wextra -Werror` clean |
 | Target | 32-bit x86, MiniOS 2.0 ABI |
 | Compiler sources | 13 `.c` files + 3 `.h` files |
-| Output | `UMP1` executables, `ELF32-i386` `-c` objects |
+| Output | `UMP1` executables, `MEX1` apps, `ELF32-i386` `-c` objects |
 | Optimization levels | `-O0`, zero-IR `-O1`, zero-IR `-Os` |
 | Assembler | one dual-syntax (AT&T + Intel) i386/i586 + x87 encoder, `-masm=att` / `-masm=intel`, `.s` / `.S` input |
 | Host platforms | Windows (MSYS2) and Linux (WSL Ubuntu, Google Colab); `build/minicc_host.exe` / `build/minicc_host` |
@@ -44,15 +45,15 @@ Audited against WG14 N3220 (the C23 working draft).
 |---|---|
 | `__STDC_VERSION__` | `202311L` |
 | ISO C23 headers | **30 / 31** — only `<threads.h>` exempt via `__STDC_NO_THREADS__ == 1` |
-| Runtime exports | **418** (`rt_blob.bin` = **58,960 B**) |
-| Slim runtime exports | **107** (`rt_slim_blob.bin` = **8,048 B**) |
+| Runtime exports | **440** (`rt_blob.bin` = **59,600 B**) |
+| Slim runtime exports | **129** (`rt_slim_blob.bin` = **8,624 B**) |
 | Integer types | `_BitInt(1..256)` |
 | Floating point | Hardware x87 `<fenv.h>`, `_Complex` + `<complex.h>` |
 | Formatting | Pure-integer Dragon4 `printf` / `snprintf` |
 | C23 features | `#embed`, `constexpr`, `typeof` / `typeof_unqual` / `auto`, `_Generic`, `_Atomic`, `_BitInt`, `<stdbit.h>`, `<stdckdint.h>` |
 | Other language features | VLAs, bit-fields, packed/aligned GNU attributes, full dual-syntax inline and standalone assembly |
 
-The 418 exports cover the runtime blob embedded into every generated executable: string/memory, stdio (including Dragon4 float formatting and `scanf`), malloc, wide strings, math, complex, bit-int helpers, `setjmp`, signals, time, locale, and the MiniOS syscall wrappers.
+The 440 exports cover the runtime blob embedded into every generated executable: string/memory, stdio (including Dragon4 float formatting and `scanf`), malloc, wide strings, math, complex, bit-int helpers, `setjmp`, signals, time, locale, and the MiniOS syscall wrappers.
 
 ### `--slim` lightweight runtime profile (`M20`)
 
@@ -60,10 +61,10 @@ The 418 exports cover the runtime blob embedded into every generated executable:
 
 | Property | Full runtime | `--slim` runtime |
 |---|---|---|
-| Blob | `rt_blob.bin` **58,960 B** | `rt_slim_blob.bin` **8,048 B** |
-| Exports | 418 | 107 |
-| `HELLO.C -O1` image | 59,728 B | **8,816 B** (UMPZ **5,375 B**) |
-| `DRAW.C -O1` image | 59,520 B | **8,608 B** (UMPZ **5,259 B**) |
+| Blob | `rt_blob.bin` **59,600 B** | `rt_slim_blob.bin` **8,624 B** |
+| Exports | 440 | 129 |
+| `HELLO.C -O1` `.MEX` | 60,592 B (UMPZ **31,455 B**) | **9,616 B** (UMPZ **5,630 B**) |
+| `DRAW.C -O1` `.MEX` | 60,560 B (UMPZ **31,375 B**) | **9,584 B** (UMPZ **5,556 B**) |
 | Formatting | Dragon4 floats, `scanf` | integer/string/char/hex/pointer `printf` |
 | 64-bit arithmetic | full helper set | `__udivdi3` / `__umoddi3` / `__divdi3` / `__moddi3` |
 
@@ -186,7 +187,7 @@ sudo apt-get install -y clang lld nasm gcc-multilib libc6-dev-i386 binutils
 Tool discovery checks the `NASM`, `CLANG`, `LD_LLD`, `OBJDUMP`, and `OBJCOPY` environment variables first, then `PATH`, then the usual MSYS2 and POSIX install directories. The host compiler is `build/minicc_host.exe` on Windows and `build/minicc_host` on Linux/macOS.
 
 ```bash
-# Dual-compiler warning gate + frontend suite: 1,522 checks, 0 failures
+# Dual-compiler warning gate + frontend suite: 1,598 checks, 0 failures
 python build_minicc.py --test-frontend
 
 # Host compiler: build/minicc_host.exe (Windows) or build/minicc_host (Linux)
@@ -221,6 +222,24 @@ Compile a small image with the lightweight runtime:
 ```bash
 ./build/minicc_host -O1 --slim examples/HELLO.C -o hello_slim.bin
 ```
+
+### `MEX1` applications and the MiniOS SDK
+
+`--mex` emits a MiniOS executable: a 64-byte `MEX1` header (ABI version,
+`CLI`/`GUI`/`SLIM` flags, entry/image/BSS/heap sizes, a 16-byte app name and
+an Adler-32 payload checksum) followed by the exact `UMP1` runtime image.
+`--mex-gui` marks a Canvas app, and `-o NAME.MEX` implies `--mex`.
+
+```bash
+./build/minicc_host -O1 --slim --mex examples/HELLO.C -o HELLO.MEX
+./build/minicc_host -O1 --slim --mex-gui --mex-name "Bounce Demo" app.c -o DEMO.MEX
+```
+
+The [MiniOS SDK](https://github.com/henryborner/minios-ai-toy/tree/main/sdk)
+adds `build` / `inspect` / `push` / `run` around that emitter (UMPZ level 9,
+header + checksum verification, binary-safe serial upload and private-floppy
+QEMU boot). Inside MiniOS the same flag works with the self-hosted compiler:
+`cc -O1 --slim --mex HELLO.C -o H.MEX`, then run `h`.
 
 On MiniOS itself:
 
