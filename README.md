@@ -5,7 +5,7 @@
 
 # MiniCC
 
-MiniCC is a 12-file, C11-clean, freestanding-buildable, self-hosting **ISO/IEC 9899:2024 (C23)** compiler for 32-bit x86.
+MiniCC is a 13-file, C11-clean, freestanding-buildable, self-hosting **ISO/IEC 9899:2024 (C23)** compiler for 32-bit x86.
 
 It produces two kinds of output:
 
@@ -14,6 +14,8 @@ It produces two kinds of output:
 
 Code generation is `-O0` plus a zero-IR `-O1` / `-Os` mode that rewrites the AST in place — no SSA, no intermediate representation, no optimization pipeline.
 
+Assembly input is handled by a single table-driven encoder that speaks **both AT&T and Intel syntax**, for GNU extended inline assembly (`asm` / `__asm__`, `asm goto`), file-scope `asm("...")` blocks and standalone `.s` / `.S` translation units.
+
 ## Overview
 
 | Property | Value |
@@ -21,12 +23,14 @@ Code generation is `-O0` plus a zero-IR `-O1` / `-Os` mode that rewrites the AST
 | Language implemented | ISO C23 (`__STDC_VERSION__ == 202311L`) |
 | Host implementation | C11, `-Wall -Wextra -Werror` clean |
 | Target | 32-bit x86, MiniOS 2.0 ABI |
-| Compiler sources | 12 `.c` files + 3 `.h` files |
+| Compiler sources | 13 `.c` files + 3 `.h` files |
 | Output | `UMP1` executables, `ELF32-i386` `-c` objects |
 | Optimization levels | `-O0`, zero-IR `-O1`, zero-IR `-Os` |
+| Assembler | one dual-syntax (AT&T + Intel) i386/i586 + x87 encoder, `-masm=att` / `-masm=intel`, `.s` / `.S` input |
+| Host platforms | Windows (MSYS2) and Linux (WSL Ubuntu, Google Colab); `build/minicc_host.exe` / `build/minicc_host` |
 | Self-hosting | Yes — stage-3 fixed point reached |
 
-The compiler is freestanding: it builds for the host (`build/minicc_host.exe`) and for inside MiniOS (`build/cc.bin`) from the same sources, with no host libc dependency in the target build.
+The compiler is freestanding: it builds for the host (`build/minicc_host(.exe)`) and for inside MiniOS (`build/cc.bin`) from the same sources, with no host libc dependency in the target build.
 
 ## Highlights & Verified Numbers
 
@@ -43,16 +47,41 @@ Audited against WG14 N3220 (the C23 working draft).
 | Floating point | Hardware x87 `<fenv.h>`, `_Complex` + `<complex.h>` |
 | Formatting | Pure-integer Dragon4 `printf` / `snprintf` |
 | C23 features | `#embed`, `constexpr`, `typeof` / `typeof_unqual` / `auto`, `_Generic`, `_Atomic`, `_BitInt`, `<stdbit.h>`, `<stdckdint.h>` |
-| Other language features | VLAs, bit-fields, packed/aligned GNU attributes, compact kernel inline asm |
+| Other language features | VLAs, bit-fields, packed/aligned GNU attributes, full dual-syntax inline and standalone assembly |
 
 The 418 exports cover the runtime blob embedded into every generated executable: string/memory, stdio (including Dragon4 float formatting and `scanf`), malloc, wide strings, math, complex, bit-int helpers, `setjmp`, signals, time, locale, and the MiniOS syscall wrappers.
+
+### Dual-syntax assembly (`M19a` / `M19b` / `M19c`)
+
+| Property | Verified |
+|---|---|
+| Encoder | `src/asm_x86.c`, one table-driven i386/i586 + x87 assembler, **4,392** lines |
+| Syntaxes | AT&T and Intel, per file (`-masm=att` / `-masm=intel`) or per block (`.att_syntax` / `.intel_syntax`) |
+| Inputs | GNU extended inline asm (`asm`/`__asm__`, `asm goto`, `%[name]`, clobbers), top-level `asm("...")`, raw `.s`, preprocessed `.S` |
+| Instruction families | ALU, shifts/rotates, `shld`/`shrd`, bit ops (`bt`/`bts`/`btr`/`btc`/`bsf`/`bsr`), SIB addressing, `cmovcc`, `setcc`, `lock`-prefixed RMW, string ops, port I/O, `mov crN`/`drN`, segment registers, `pushf`/`popf`, `cpuid`/`rdtsc`/`rdmsr`/`wrmsr`, full x87 stack semantics |
+| Clang encoding differential | **1,077** distinct instruction forms (**541** AT&T + **536** Intel), **0** `(bad)` bytes, exact semantic match against `clang --target=i386-unknown-none-elf -m32` |
+| Live differential | **83** golden cases × `-O0`/`-O1` × AT&T/Intel = **332** MiniOS QEMU runs, plus **78 × 4 = 312** host `clang -m32` runs |
+| Bugs found & fixed | **10** encoder/semantic differences surfaced by Clang/GAS differential testing (symbol-table label types, ALU opcode family, Intel `push seg` width, `jcxz` address prefix, word/dword port I/O opcodes, AT&T and Intel x87 operand swaps, Intel `pushf`/`popf`, mid-block syntax directives, negative `[ebp+off]` disp32) |
+
+### Continuous bug hunting on Google Colab
+
+[`colab/MiniCC_Colab_Fuzzer.ipynb`](colab/MiniCC_Colab_Fuzzer.ipynb) is a ready-to-run Colab notebook that
+builds MiniCC on Ubuntu and then runs, forever:
+
+- a **multi-core Csmith differential fuzzer** (`gcc -m32` + UBSan oracle filtering UB/hangs, then MiniCC
+  `-O0` and `-O1` objects linked with `gcc -m32 -no-pie` and compared on exit code and `checksum = ...`),
+- a **dual-syntax inline-asm fuzzer** (MiniCC vs `clang -m32`, `objdump -d -M intel` `(bad)` scan, native run comparison),
+- an optional **`cvise` minimizer** that shrinks every saved reproducer (in testing it cut a 78 KB Csmith
+  failure to 115 bytes).
+
+Every failure is archived to Google Drive with the exact reproducer command line.
 
 ### Zero-IR `-O1` / `-Os` impact
 
 | Target | `-O0` | `-O1` | Change |
 |---|---:|---:|---|
 | Self-hosted `CC2.BIN` | 962,560 B | **689,664 B** | **−28.3%** total / **−42.7%** `.text` |
-| MiniOS kernel (`kernel.c` + `gui.c` + `fdc.c` + `umpz.c`) | 396,436 B | **246,340 B** | **−37.9%** |
+| MiniOS kernel (`kernel.c` + `gui.c` + `fdc.c` + `umpz.c`) | 396,436 B | **246,788 B** | **−37.7%** |
 | SQLite 3.7.17 + runner (`SQLSLT.BIN`) | 944,080 B | **558,592 B** | **−40.8%** |
 
 ### Self-hosting & real-world validation
@@ -61,8 +90,11 @@ Executed against [`minios-ai-toy`](https://github.com/henryborner/minios-ai-toy)
 
 | Validation | Result |
 |---|---|
+| Stage-3 fixed point (`-O1`) | 13 files, `CC2 == CC3 = ` **787,968 B**, `SHA-256: 459f4a67158106be973fbe59c96c931c4361c9ebc26f0a4926a3c5f96d52bcaf` |
 | Stage-3 fixed point | `SHA-256(CC2.BIN) == SHA-256(CC3.BIN)`, in both `-O0` and `-O1`, inside MiniOS QEMU |
-| MiniOS kernel rebuild | All **4** unmodified kernel C files (**12,895** lines) compiled via `-c` ELF32; the resulting OS booted live (640×480 VBE + 320×200 VGA + `selftest` + MicroPython + on-device `CC.BIN`, **0** frame leaks) |
+| Frontend conformance | **1,455 / 1,455** checks, 0 warnings on the host build and on the freestanding i386 build |
+| Assembly differential | **1,077** instruction forms match Clang exactly; **332** live MiniOS QEMU asm runs; **312** host `clang -m32` runs |
+| MiniOS kernel rebuild | All **4** unmodified kernel C files (**12,895** lines) compiled via `-c` ELF32; the resulting OS booted live (640×480 VBE + 320×200 VGA + `selftest` + MicroPython + on-device `CC.BIN`, **0** frame leaks). The `-O1` kernel image is **246,788 B** (stub **84,529 B**) |
 | Three-way differential | **356 / 356** match: Clang 22.1.7 == GCC 15.2.0 / glibc 2.43 == MiniCC (`-O0` and `-O1`) |
 | Edge-value matrix | **88,818 / 88,818** operations (`-O0` and `-O1`) |
 | `c-testsuite` | **213 / 213** applicable tests |
@@ -74,12 +106,13 @@ Executed against [`minios-ai-toy`](https://github.com/henryborner/minios-ai-toy)
 
 | Path | Contents |
 |---|---|
-| `src/` | Compiler frontend and backends: lexer, preprocessor, parser, constant evaluator, x86 / i64 / x87 / atomic / `_BitInt` code generators, UMP1 emitter, embedded headers, driver (`main.c`) |
+| `src/` | Compiler frontend and backends: lexer, preprocessor, parser, constant evaluator, x86 / i64 / x87 / atomic / `_BitInt` code generators, dual-syntax assembler (`asm_x86.c`), UMP1 emitter, embedded headers, driver (`main.c`) |
 | `rt/` | Freestanding C23 runtime: libc, stdio, malloc, math, complex, bit-int, time, signals, fenv, MiniOS syscalls, NASM entry points, linker scripts |
 | `rt/include/` | 30 ISO C23 headers plus `fcntl.h`, `unistd.h`, `minios.h`, `sys/types.h` |
 | `examples/` | `HELLO.C` and `DRAW.C` — in-guest samples for the MiniOS shell |
+| `colab/` | `MiniCC_Colab_Fuzzer.ipynb` — continuous Csmith + inline-asm differential fuzzer for Google Colab |
 | `build_minicc.py` | Single build driver: runtime blob, frontend tests, host compiler, self-hosted `CC.BIN` |
-| `test_frontend.c` | Frontend conformance suite (1,432 checks) |
+| `test_frontend.c` | Frontend conformance suite (1,455 checks) |
 
 Generated artifacts live in `build/` and `gen/` and are ignored by Git. `gen/rt_embed.h` (the embedded runtime blob and export table) is regenerated automatically by every build entry point.
 
@@ -92,13 +125,20 @@ Requirements:
 - `ld.lld`, `objdump`, `objcopy` (LLVM or GNU binutils)
 - NASM 2.16+
 
-Tool discovery checks the `NASM`, `CLANG`, `LD_LLD`, `OBJDUMP`, and `OBJCOPY` environment variables first, then `PATH`, then the usual MSYS2 and POSIX install directories.
+On Ubuntu / WSL / Google Colab:
 
 ```bash
-# Dual-compiler warning gate + frontend suite: 1,432 checks, 0 failures
+sudo apt-get update -qq
+sudo apt-get install -y clang lld nasm gcc-multilib libc6-dev-i386 binutils
+```
+
+Tool discovery checks the `NASM`, `CLANG`, `LD_LLD`, `OBJDUMP`, and `OBJCOPY` environment variables first, then `PATH`, then the usual MSYS2 and POSIX install directories. The host compiler is `build/minicc_host.exe` on Windows and `build/minicc_host` on Linux/macOS.
+
+```bash
+# Dual-compiler warning gate + frontend suite: 1,455 checks, 0 failures
 python build_minicc.py --test-frontend
 
-# Host compiler: build/minicc_host.exe
+# Host compiler: build/minicc_host.exe (Windows) or build/minicc_host (Linux)
 python build_minicc.py --host
 
 # Self-hosted compiler image for MiniOS: build/cc.bin
@@ -115,6 +155,14 @@ Compile a program with the host driver:
 ```bash
 python build_minicc.py --host
 ./build/minicc_host -O1 -c examples/HELLO.C -o hello.o
+gcc -m32 -no-pie hello.o -o hello && ./hello
+```
+
+Assembly input works the same way:
+
+```bash
+./build/minicc_host -c add3.s -o add3.o            # raw AT&T assembly
+./build/minicc_host -masm=intel -c add3.s -o a.o   # and the same file in Intel syntax
 ```
 
 On MiniOS itself:
@@ -132,7 +180,7 @@ Standard headers are embedded in the compiler binary, so no include path is requ
 - **No decimal or imaginary types.** `_Decimal32/64/128` and `_Imaginary` are not implemented.
 - **No wide formatted I/O.** `fwprintf` / `fwscanf` and friends are missing; narrow `printf`/`scanf` are complete.
 - **ASCII-only identifiers.** No universal character names in identifiers.
-- **Narrow inline asm.** The kernel-targeted inline assembler covers the constructs MiniOS needs, not the full GNU dialect.
+- **GNU inline asm is practical, not complete.** The dual-syntax encoder covers GNU extended asm with named and positional operands, `=`/`+`/`&` modifiers, `a c d b S D r q m i n g` constraints, x87 `t`/`f` operands and `asm goto`, but not every operand modifier letter, vector/SSE registers, or AVX.
 - **Zero-IR `-O1` only.** There is no SSA, no register allocator, and no general optimization framework. `-O1`/`-Os` are single-pass AST rewrites; do not expect GCC/Clang-class code quality.
 - **One ABI.** The target is 32-bit x86 MiniOS (`UMP1` and System V `ELF32-i386`); other operating systems and 64-bit targets are out of scope.
 

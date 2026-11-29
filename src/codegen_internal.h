@@ -77,6 +77,7 @@ struct CgGen {
     CgLabelFix *labfix;
     CgStr *strs;
     CgFpConst *fp_consts;
+    int next_asm_id;    /* M19b: unique number for inline `asm` blocks */
     int failed;
 };
 
@@ -121,6 +122,17 @@ int cg_new_label(CgGen *g);
 void cg_place_label(CgGen *g, int id);
 void emit_jcc_label(CgGen *g, int cc, int label);
 void emit_jmp_label(CgGen *g, int label);
+
+/* M19a: C labels used by `asm goto`, and section emission helpers shared with
+ * asm_x86.c (top-level asm and the inline-asm encoder). */
+int cg_lookup_c_label(CgGen *g, const char *name);
+void cg_emit_sec8(CgGen *g, int sec, unsigned int v);
+int cg_sec_len(CgGen *g, int sec);
+CgSymLoc *cg_define_sym(CgGen *g, Sym *sym, int sec, int off, int size);
+
+/* M19a: GNU inline / top-level assembly backend (asm_x86.c). */
+void cg_gen_asm(CgGen *g, Node *n);
+void cg_gen_top_asms(CgGen *g);
 
 /* 64-bit (long long / unsigned long long) interface. */
 int cg_i64_type(Type *t);

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""MiniCC build driver.
+"""MiniCC build driver (standalone repository).
 
-`--rt-only` builds build/rt_blob.elf and build/rt_blob.bin from rt/, validates
-the UMP1 header, parses rt_blob.elf with `objdump -t` and generates
+`--rt-only` builds build/rt_blob.elf and rt_blob.bin from rt/, validates the
+UMP1 header, parses rt_blob.elf with `objdump -t` and generates
 gen/rt_embed.h (rt_blob[], RT_USER_BASE, rt_exports[]).
 
 `--test-frontend` (Milestone M3) compiles every src/*.c with both the host
@@ -10,13 +10,19 @@ compiler and the freestanding i386 compiler using -Wall -Wextra -Werror, then
 builds and runs test_frontend.c.
 
 `--host` (Milestone M4) regenerates rt_embed.h when needed, builds
-build/minicc_host.exe from all src/*.c and re-runs the freestanding i386
+build/minicc_host(.exe) from all src/*.c and re-runs the freestanding i386
 zero-warning gate.
 
 Milestone M5 adds `--cc` / `--stage`: cross-compile rt/*.c together with
 src/*.c into the in-guest self-hosted compiler build/cc.bin (and optionally
 stage it to build/cc_staged.bin).  Running the script with no action flags
 builds the runtime blob and CC.BIN.
+
+Milestone M19d makes the driver fully cross-platform: the same checkout builds
+on Windows (MSYS2) and on Linux (WSL Ubuntu, Google Colab).  Tools are located
+through $NASM / $CLANG / $LD_LLD / $OBJDUMP / $OBJCOPY, then PATH, then the
+usual MSYS2 and POSIX install directories; the host compiler is
+`minicc_host.exe` on Windows and `minicc_host` everywhere else.
 """
 from __future__ import annotations
 
@@ -28,6 +34,13 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+
+# M19d: the same driver builds on Windows (MSYS2) and on Linux (WSL, Google
+# Colab Ubuntu).  Only the executable suffix differs; every tool is located
+# through $ENV overrides, then PATH, then the usual install directories.
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+HOST_EXE_NAME = "minicc_host" + EXE_SUFFIX
+FRONTEND_EXE_NAME = "minicc_frontend_test" + EXE_SUFFIX
 
 # Standalone layout: this script lives at the repository root, so every path
 # below resolves inside the checkout and needs no MiniOS tree.
@@ -64,6 +77,7 @@ FRONTEND_SOURCES = [
     "codegen_fp.c",
     "codegen_atomic.c",
     "codegen_bitint.c",
+    "asm_x86.c",
     "emit_ump1.c",
 ]
 
@@ -77,10 +91,11 @@ CODEGEN_SOURCES = [
     "codegen_fp.c",
     "codegen_atomic.c",
     "codegen_bitint.c",
+    "asm_x86.c",
 ]
 
 
-# Shared runtime sources (rt/).  The build also globs *.c so a new
+# Shared runtime sources (c/minicc/rt).  The build also globs *.c so a new
 # file is picked up automatically; this list is where each milestone
 # registers its additions.  M11b adds <time.h> and <signal.h>.
 RT_SRCS = [
@@ -147,10 +162,10 @@ RT_BASE = 0x00400000
 RT_MAGIC = 0x4D435254
 RT_MAX_BYTES = 65536
 UMP1_MAX_TOTAL = 0xEC000
-# M6-M12 "grow first, compress in M12" roadmap: CC.BIN may grow up to
-# 384 KiB while the UMP1 window check (image_size + bss_size <= 0x80000)
-# below stays strict.  M12 introduces transparent compression.
-CC_MAX_BYTES = 384 * 1024
+# M6-M12 "grow first, compress in M12" roadmap.  M19a raises the ceiling to
+# 512 KiB: the real Ring-3 UMP1 window is 944 KiB and compressed UMPZ stays
+# comfortably below 200 KiB.
+CC_MAX_BYTES = 512 * 1024
 
 # Direct-link CC.BIN compiler flags.  These mirror the MPY.BIN-style
 # freestanding i386 configuration and deliberately do NOT define
@@ -182,7 +197,7 @@ CC_CFLAGS = [
 
 # Every public C/minios symbol that must survive --gc-sections.  The linker
 # keeps them via -u/--undefined.  Keep this list in sync with the
-# declarations in rt/include/.
+# declarations in c/minicc/rt/include/.
 PUBLIC_FUNCTIONS = [
     # rt_malloc.c
     "malloc", "calloc", "realloc", "free",
@@ -337,30 +352,31 @@ RT_CFLAGS = [
 ]
 
 
-# Tool lookup order: explicit $NASM / $CLANG / $LD_LLD / $OBJDUMP / $OBJCOPY
-# overrides first, then PATH, then the common MSYS2 and POSIX install dirs.
+# Cross-platform tool discovery (M19d).  `$NASM` / `$CLANG` / `$LD_LLD` /
+# `$OBJDUMP` / `$OBJCOPY` always win, then PATH, then these fallbacks.
 TOOL_ENV = {
     "nasm": "NASM",
     "clang": "CLANG",
     "ld.lld": "LD_LLD",
+    "ld.lld.exe": "LD_LLD",
     "objdump": "OBJDUMP",
     "objcopy": "OBJCOPY",
 }
-TOOL_DIRS = [
+MSYS_CANDIDATES = [
     Path("C:/msys64/ucrt64/bin"),
     Path("C:/msys64/usr/bin"),
-    Path("/usr/bin"),
-    Path("/usr/local/bin"),
 ]
 
 
 def tool_paths(*names: str) -> list[Path]:
-    """Last-resort locations for a tool, searched after $ENV and PATH."""
-    paths: list[Path] = []
-    for directory in TOOL_DIRS:
+    """MSYS2 + Linux install locations searched after PATH."""
+    paths: list[Path] = [ROOT / "tools" / "nasm-2.16.03" / "nasm.exe"]
+    for directory in MSYS_CANDIDATES:
+        for name in names:
+            paths.append(directory / (name + EXE_SUFFIX))
+    for directory in (Path("/usr/bin"), Path("/usr/local/bin")):
         for name in names:
             paths.append(directory / name)
-            paths.append(directory / f"{name}.exe")
     return paths
 
 
@@ -372,6 +388,7 @@ OBJCOPY_PATHS = tool_paths("objcopy")
 
 
 def find_tool(names: list[str], extra: list[Path]) -> str:
+    """Locate a tool: $ENV override, PATH, then the given fallback paths."""
     for name in names:
         override = os.environ.get(TOOL_ENV.get(name, name.upper()))
         if not override:
@@ -732,7 +749,7 @@ def run_host_build() -> int:
         ])
         objects.append(obj)
 
-    exe = BUILD / "minicc_host.exe"
+    exe = BUILD / HOST_EXE_NAME
     print(f"[minicc] linking {exe.relative_to(ROOT)}")
     run([clang, *HOST_CFLAGS, f"-I{SRC}", *map(str, objects), "-o", str(exe)])
 
@@ -744,7 +761,7 @@ def run_host_build() -> int:
             "-o", str(x86_obj / f"{src.stem}.o"),
         ])
 
-    print(f"[minicc] minicc_host.exe: {exe.stat().st_size} bytes")
+    print(f"[minicc] {HOST_EXE_NAME}: {exe.stat().st_size} bytes")
     print("[minicc] --host: host driver built; freestanding gate passed")
     return 0
 
@@ -785,7 +802,7 @@ def run_frontend_tests() -> int:
     if missing:
         raise SystemExit("[minicc] missing frontend source(s): " + ", ".join(missing))
 
-    exe = BUILD / "minicc_frontend_test.exe"
+    exe = BUILD / FRONTEND_EXE_NAME
     print("[minicc] linking host frontend test")
     run([
         clang, *HOST_CFLAGS, f"-I{SRC}", str(FRONTEND_TEST), *frontend,

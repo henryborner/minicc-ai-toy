@@ -60,6 +60,16 @@ static int resolve_target(CcState *cc, CgOutput *out, CgFixup *f,
                  (unsigned int)f->addend;
         return 0;
 
+    case CG_TGT_DATA:
+        *value = data_base + (unsigned int)f->target_off +
+                 (unsigned int)f->addend;
+        return 0;
+
+    case CG_TGT_BSS:
+        *value = bss_base + (unsigned int)f->target_off +
+                 (unsigned int)f->addend;
+        return 0;
+
     case CG_TGT_SYM: {
         CgSymLoc *loc = cg_find_sym(out, f->sym);
         if (!loc) {
@@ -75,6 +85,7 @@ static int resolve_target(CcState *cc, CgOutput *out, CgFixup *f,
         }
         switch (loc->sec) {
         case CG_SEC_TEXT:   base = text_base; break;
+        case CG_SEC_RODATA: base = rodata_base; break;
         case CG_SEC_DATA:   base = data_base; break;
         case CG_SEC_BSS:    base = bss_base; break;
         default:            base = text_base; break;
@@ -189,6 +200,8 @@ int cg_emit_ump1(CcState *cc, CgOutput *out, const char *path, int allow_large)
 
         if (f->patch_sec == CG_SEC_TEXT)
             patch_base = text_base;
+        else if (f->patch_sec == CG_SEC_RODATA)
+            patch_base = rodata_base;
         else if (f->patch_sec == CG_SEC_DATA)
             patch_base = data_base;
         else {
@@ -344,6 +357,7 @@ static int elf_sec_index(int sec)
 {
     switch (sec) {
     case CG_SEC_TEXT:   return ELF_SEC_TEXT;
+    case CG_SEC_RODATA: return ELF_SEC_RODATA;
     case CG_SEC_DATA:   return ELF_SEC_DATA;
     case CG_SEC_BSS:    return ELF_SEC_BSS;
     default:            return ELF_SEC_TEXT;
@@ -404,16 +418,19 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
     Buf symbytes;
     Buf reltext;
     Buf reldata;
+    Buf relrodata;
     Buf img;
     CgSymLoc *loc;
     CgFixup *f;
     unsigned char *textbytes = NULL;
+    unsigned char *rodatabytes = NULL;
     unsigned char *databytes = NULL;
     int first_local;
     int first_global;
     int i;
     int text_off, rodata_off, data_off, bss_off;
     int symtab_off, strtab_off, shstr_off, reltext_off, reldata_off;
+    int relrodata_off;
     int shoff;
     int text_align;
     int data_align;
@@ -429,7 +446,7 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
     int rc = -1;
     unsigned int sh_name_text, sh_name_rodata, sh_name_data, sh_name_bss;
     unsigned int sh_name_symtab, sh_name_strtab, sh_name_shstrtab;
-    unsigned int sh_name_reltext, sh_name_reldata;
+    unsigned int sh_name_reltext, sh_name_reldata, sh_name_relrodata;
 
     if (!cc || !out || !path)
         return -1;
@@ -440,6 +457,7 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
     buf_init(&symbytes);
     buf_init(&reltext);
     buf_init(&reldata);
+    buf_init(&relrodata);
     buf_init(&img);
     buf_putc(&strtab, 0);       /* index 0: empty string */
 
@@ -484,8 +502,13 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
 
         if (!sym || !sym->is_static)
             continue;
-        memset(&s, 0, sizeof(s));
         base = sym->asm_label ? sym->asm_label : sym->name;
+        /* M19c: GNU as discards `.L*` temporary labels from the symbol table.
+         * Keeping them here makes objdump -d mistake them for data objects
+         * and stop disassembling the rest of .text. */
+        if (base && strncmp(base, ".L", 2) == 0)
+            continue;
+        memset(&s, 0, sizeof(s));
         if (!base || !base[0])
             base = "L";
         buf_init(&tmp);
@@ -588,6 +611,12 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
             goto oom;
         memcpy(textbytes, out->text.data, text_size);
     }
+    if (rodata_size) {
+        rodatabytes = (unsigned char *)malloc(rodata_size);
+        if (!rodatabytes)
+            goto oom;
+        memcpy(rodatabytes, out->rodata.data, rodata_size);
+    }
     if (data_size) {
         databytes = (unsigned char *)malloc(data_size);
         if (!databytes)
@@ -605,6 +634,10 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
         if (f->patch_sec == CG_SEC_TEXT) {
             patch = textbytes;
             limit = text_size;
+            rtype = f->kind == CG_FIX_REL32 ? ELF_R_386_PC32 : ELF_R_386_32;
+        } else if (f->patch_sec == CG_SEC_RODATA) {
+            patch = rodatabytes;
+            limit = rodata_size;
             rtype = f->kind == CG_FIX_REL32 ? ELF_R_386_PC32 : ELF_R_386_32;
         } else if (f->patch_sec == CG_SEC_DATA) {
             patch = databytes;
@@ -627,6 +660,14 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
             break;
         case CG_TGT_TEXT:
             idx = ELF_SEC_TEXT;
+            addend += f->target_off;
+            break;
+        case CG_TGT_DATA:
+            idx = ELF_SEC_DATA;
+            addend += f->target_off;
+            break;
+        case CG_TGT_BSS:
+            idx = ELF_SEC_BSS;
             addend += f->target_off;
             break;
         case CG_TGT_SYM:
@@ -656,6 +697,10 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
             elf_buf_u32(&reltext, (unsigned int)f->patch_off);
             elf_buf_u32(&reltext,
                         ((unsigned int)idx << 8) | (unsigned int)rtype);
+        } else if (f->patch_sec == CG_SEC_RODATA) {
+            elf_buf_u32(&relrodata, (unsigned int)f->patch_off);
+            elf_buf_u32(&relrodata,
+                        ((unsigned int)idx << 8) | (unsigned int)rtype);
         } else {
             elf_buf_u32(&reldata, (unsigned int)f->patch_off);
             elf_buf_u32(&reldata,
@@ -684,13 +729,14 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
     sh_name_shstrtab = (unsigned int)elf_str_add(&shstr, ".shstrtab");
     sh_name_reltext = (unsigned int)elf_str_add(&shstr, ".rel.text");
     sh_name_reldata = (unsigned int)elf_str_add(&shstr, ".rel.data");
+    sh_name_relrodata = (unsigned int)elf_str_add(&shstr, ".rel.rodata");
 
     /* --- assemble the file --- */
     {
         unsigned char *p;
         int ehsize = 52;
         int shentsize = 40;
-        int shnum = 10;
+        int shnum = 11;
 
         while (img.len < ehsize)
             buf_putc(&img, 0);
@@ -701,7 +747,7 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
         elf_pad(&img, 16);
         rodata_off = img.len;
         if (rodata_size)
-            buf_put(&img, out->rodata.data, (int)rodata_size);
+            buf_put(&img, rodatabytes, (int)rodata_size);
         elf_pad(&img, data_align);
         data_off = img.len;
         if (data_size)
@@ -724,6 +770,9 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
         reldata_off = img.len;
         if (reldata.len)
             buf_put(&img, reldata.data, reldata.len);
+        relrodata_off = img.len;
+        if (relrodata.len)
+            buf_put(&img, relrodata.data, relrodata.len);
         elf_pad(&img, 4);
         shoff = img.len;
 
@@ -800,6 +849,15 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
                 info = ELF_SEC_DATA;
                 align = 4;
                 entsize = 8;
+            } else if (i == 10) {
+                name = sh_name_relrodata;
+                type = ELF_SHT_REL;
+                offset = (unsigned int)relrodata_off;
+                size = (unsigned int)relrodata.len;
+                link = 5;
+                info = ELF_SEC_RODATA;
+                align = 4;
+                entsize = 8;
             }
             elf_buf_u32(&img, name);
             elf_buf_u32(&img, type);
@@ -861,6 +919,7 @@ oom:
 
 done:
     free(textbytes);
+    free(rodatabytes);
     free(databytes);
     free(map_buckets);
     free(map_next);
@@ -871,6 +930,7 @@ done:
     buf_free(&symbytes);
     buf_free(&reltext);
     buf_free(&reldata);
+    buf_free(&relrodata);
     buf_free(&img);
     return rc;
 }

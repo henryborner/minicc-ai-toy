@@ -23,10 +23,27 @@ extern int minios_wait(int pid, int nohang);
 
 static void usage(void)
 {
-    printf("usage: cc [-I dir] [-D NAME[=VAL]] [-c] [-O0|-O1|-Os] "
-           "[-o OUT.BIN] FILE1.C [FILE2.C ...]\n");
+    printf("usage: cc [-I dir] [-D NAME[=VAL]] [-masm=att|intel] "
+           "[-c] [-O0|-O1|-Os] [-o OUT.BIN] FILE1.C [FILE2.C ...]\n");
     printf("       cc [-I dir] [-D NAME[=VAL]] -run FILE.C [args...]\n");
     printf("       cc ... --allow-large-image FILE1.C ...\n");
+    printf("       FILE may be .c, .s (raw assembly) or .S (preprocessed "
+           "assembly)\n");
+}
+
+/* M19a: exact `.s` / `.S` recognition (case matters on every host). */
+static int asm_source_kind(const char *path)
+{
+    size_t n;
+
+    if (!path)
+        return 0;
+    n = strlen(path);
+    if (n >= 2 && path[n - 2] == '.' && path[n - 1] == 's')
+        return 1;               /* raw .s */
+    if (n >= 2 && path[n - 2] == '.' && path[n - 1] == 'S')
+        return 2;               /* preprocessed .S */
+    return 0;
 }
 
 static void make_default_output(const char *src, char *out, int cap,
@@ -214,6 +231,14 @@ int main(int argc, char **argv)
             obj_mode = 1;
             continue;
         }
+        if (strcmp(a, "-masm=intel") == 0) {
+            cc->asm_intel = 1;
+            continue;
+        }
+        if (strcmp(a, "-masm=att") == 0) {
+            cc->asm_intel = 0;
+            continue;
+        }
         /* M18: `-O0` keeps the exact unoptimized default; every other
          * supported -O spelling (and -O3) selects the single -O1 level. */
         if (a[0] == '-' && a[1] == 'O') {
@@ -299,9 +324,17 @@ int main(int argc, char **argv)
 
     /* M13a: every `.c` operand is its own translation unit (own macros,
      * typedefs, tags and `static` names); external-linkage names are shared,
-     * so `extern` declarations in one file bind to definitions in another. */
-    for (i = 0; i < nsource; i++)
-        (void)cc_parse_tu_file(cc, sources[i], sources[i]);
+     * so `extern` declarations in one file bind to definitions in another.
+     * M19a: `.s` / `.S` operands become top-level assembly blocks instead. */
+    for (i = 0; i < nsource; i++) {
+        int kind = asm_source_kind(sources[i]);
+        if (kind == 1)
+            (void)cc_parse_asm_file(cc, sources[i], sources[i], 0);
+        else if (kind == 2)
+            (void)cc_parse_asm_file(cc, sources[i], sources[i], 1);
+        else
+            (void)cc_parse_tu_file(cc, sources[i], sources[i]);
+    }
 
     if (cc_error_count(cc) > 0) {
         fprintf(stderr, "cc: %d error(s); no output written\n",
@@ -313,6 +346,7 @@ int main(int argc, char **argv)
     cg_output_init(&out, cc);
     out.obj_mode = obj_mode ? 1u : 0u;
     out.opt_level = opt_level;
+    out.asm_intel = cc->asm_intel;
     if (cg_generate(cc, &out) != 0 || cc_error_count(cc) > 0) {
         fprintf(stderr, "cc: code generation failed; no output written\n");
         cg_output_free(&out);

@@ -477,18 +477,30 @@ typedef enum NodeKind {
                      * operands and the rest are inputs. */
 } NodeKind;
 
-/* One GCC extended-inline-assembly operand (M17b).  `cons` is the decoded
- * constraint string ("=a", "Nd", "m", ...).  The parser records the operand
- * expression and a private 4-byte frame slot; the backend fills in `reg`,
- * `is_mem` and `width` when it lowers the statement. */
+/* One GCC extended-inline-assembly operand (M17b/M19a).  `name` is the
+ * optional symbolic `[name]` operand, `cons` the decoded constraint string
+ * ("=&r", "+m", "0", "Nd", "i", ...).  The parser records the operand
+ * expression and a private frame slot; the backend fills in `reg`, `is_mem`
+ * and `width` when it lowers the statement. */
 typedef struct AsmOperand {
-    char cons[8];
+    char name[32];          /* optional `[name]` symbolic operand */
+    char cons[16];          /* constraint string */
     Node *expr;
     int is_out;
+    int is_rw;              /* `+` read-write constraint */
+    int is_earlyclobber;    /* `&` modifier */
     int is_mem;
+    int is_imm;             /* i/n/I/J/K/M/N immediate operand */
+    int is_x87;             /* M19b: `t` / `f` x87 stack operand */
+    int match_op;           /* `"0".."9"` / `"[name]"` match index, or -1 */
     int reg;
+    int reg_hi;             /* 64-bit `"A"`: high half (edx), or -1 */
     int slot;
+    int slot_hi;            /* extra 4-byte slot for a 64-bit operand */
     int width;
+    int64_t imm_val;
+    Sym *imm_sym;
+    int imm_has_val;
 } AsmOperand;
 
 /* One of the ISO C23 <stdckdint.h> checked integer operations (M10d). */
@@ -627,12 +639,30 @@ struct Node {
     int cx_off;
     int cx_tmp1;
     int cx_tmp2;
-    /* M17b GNU extended inline assembly. */
-    char *asm_text;         /* decoded instruction template */
+    /* M17b/M19a GNU extended inline assembly. */
+    char *asm_text;         /* raw decoded template (%% kept for M19a) */
     AsmOperand *asm_ops;    /* outputs[0..asm_nouts-1], then inputs */
     int asm_nops;
     int asm_nouts;
+    unsigned int asm_clobber_mask; /* bits 0..7 GPRs, 8 cc, 9 memory, 10 x87 */
+    char **asm_goto_labels; /* `asm goto` C label names */
+    int asm_ngoto;
+    unsigned asm_extended : 1;    /* at least one `:` operand section */
+    unsigned asm_is_volatile : 1;
+    unsigned asm_is_goto : 1;
+    int asm_dialect;        /* -1 = global -masm, 0 = AT&T, 1 = Intel */
 };
+
+/* One file-scope GNU top-level `asm("...")` block (M19a), including the
+ * contents of a separately supplied `.s` / `.S` source file.  Blocks keep
+ * their source order through `top_asms_tail`. */
+typedef struct TopAsm {
+    char *text;
+    const char *file;
+    int line;
+    int dialect;            /* -1 = inherit -masm, 0 = AT&T, 1 = Intel */
+    struct TopAsm *next;
+} TopAsm;
 
 /* ------------------------------------------------------------------ */
 /* Macros (preprocessor)                                               */
@@ -733,6 +763,11 @@ typedef struct CcState {
      * without the surrounding quotes, plus their terminating NUL. */
     char date_str[12];
     char time_str[9];
+
+    /* M19a: file-scope top-level assembly + -masm=intel|att selection. */
+    TopAsm *top_asms;
+    TopAsm *top_asms_tail;
+    int asm_intel;
 } CcState;
 
 /* ------------------------------------------------------------------ */
@@ -756,6 +791,18 @@ void cc_init_datetime(CcState *cc);
  * Returns 0 on success, non-zero if diagnostics were emitted. */
 int cc_parse_file(CcState *cc, const char *path, const char *display_name);
 int cc_parse_text(CcState *cc, const char *name, const char *text);
+
+/* M19a: append one file-scope assembly block (preserving source order).
+ * `text` is copied into the CcState arena. */
+int cc_add_top_asm(CcState *cc, const char *text, const char *file, int line,
+                   int dialect);
+
+/* M19a: read a `.s` (preprocess == 0) or `.S` (preprocess != 0) assembly
+ * source file into the top-level assembly list.  The `.S` path performs its
+ * own line-oriented preprocessor so assembly spelling ($0x80, %eax, ...) is
+ * preserved verbatim. */
+int cc_parse_asm_file(CcState *cc, const char *path, const char *display_name,
+                      int preprocess);
 
 /* M13a: translation-unit isolation for multi-file compilation.
  *

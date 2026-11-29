@@ -10,6 +10,13 @@
  *
  * The output token stream is handed directly to the recursive-descent parser.
  */
+/* M19d: glibc hides localtime_r() under strict -std=c11 unless a POSIX
+ * feature-test macro is requested.  Windows/MSYS2 exposes it unconditionally,
+ * which is why the Linux host build caught this.  Only the host libc headers
+ * are affected; the freestanding/guest builds ignore the macro. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "minicc.h"
 
 #include <stdio.h>
@@ -3096,6 +3103,1038 @@ int cc_parse_text(CcState *cc, const char *name, const char *text)
     return parse_source(cc, name ? name : "<input>", text,
                         (int)strlen(text));
 }
+
+/* ------------------------------------------------------------------ */
+/* M19a: file-scope assembly and `.S` preprocessor                     */
+/* ------------------------------------------------------------------ */
+
+int cc_add_top_asm(CcState *cc, const char *text, const char *file, int line,
+                   int dialect)
+{
+    TopAsm *ta;
+
+    if (!cc || !text)
+        return -1;
+    ta = (TopAsm *)cc_alloc(cc, (int)sizeof(TopAsm));
+    if (!ta)
+        return -1;
+    ta->text = cc_strdup(cc, text);
+    ta->file = cc_strdup(cc, file ? file : "<asm>");
+    ta->line = line;
+    ta->dialect = dialect;
+    ta->next = NULL;
+    if (cc->top_asms_tail)
+        cc->top_asms_tail->next = ta;
+    else
+        cc->top_asms = ta;
+    cc->top_asms_tail = ta;
+    return 0;
+}
+
+/* A deliberately small textual macro table for `.S` files.  Assembly spelling
+ * is preserved verbatim: only identifiers outside string/char literals are
+ * candidates for expansion. */
+typedef struct AsmMacro {
+    char *name;
+    char *body;
+    char *params[16];
+    int nparams;
+    int is_function;
+    int variadic;
+    struct AsmMacro *next;
+} AsmMacro;
+
+static int asmpp_id_start(int c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static int asmpp_id_char(int c)
+{
+    return asmpp_id_start(c) || (c >= '0' && c <= '9');
+}
+
+static AsmMacro *asmpp_find(AsmMacro *m, const char *name, int len)
+{
+    for (; m; m = m->next) {
+        if ((int)strlen(m->name) == len && strncmp(m->name, name, (size_t)len) == 0)
+            return m;
+    }
+    return NULL;
+}
+
+static int asmpp_defined(CcState *cc, AsmMacro *macros, const char *name,
+                         int len)
+{
+    char buf[128];
+    if (len <= 0 || len >= (int)sizeof(buf))
+        return 0;
+    memcpy(buf, name, (size_t)len);
+    buf[len] = 0;
+    if (asmpp_find(macros, buf, len))
+        return 1;
+    return macro_find(cc, buf) != NULL;
+}
+
+static void asmpp_remove(AsmMacro **head, const char *name, int len)
+{
+    AsmMacro **pp = head;
+
+    while (*pp) {
+        AsmMacro *m = *pp;
+        if ((int)strlen(m->name) == len &&
+            strncmp(m->name, name, (size_t)len) == 0) {
+            *pp = m->next;
+            return;
+        }
+        pp = &m->next;
+    }
+}
+
+static void asmpp_expand_text(CcState *cc, AsmMacro *macros, const char *s,
+                              int len, Buf *out, int depth);
+
+static void asmpp_emit_body(CcState *cc, AsmMacro *macros, AsmMacro *m,
+                            Buf *args, int nargs, Buf *out, int depth)
+{
+    Buf sub;
+    const char *b = m->body;
+    int i = 0;
+    int blen = (int)strlen(b);
+
+    buf_init(&sub);
+    while (i < blen) {
+        int c = (unsigned char)b[i];
+        if (c == '"' || c == '\'') {
+            int q = c;
+            buf_putc(&sub, c);
+            i++;
+            while (i < blen) {
+                c = (unsigned char)b[i++];
+                buf_putc(&sub, c);
+                if (c == '\\' && i < blen) {
+                    buf_putc(&sub, (unsigned char)b[i++]);
+                } else if (c == q) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (asmpp_id_start(c)) {
+            int start = i;
+            int k;
+            int matched = 0;
+            while (i < blen && asmpp_id_char((unsigned char)b[i]))
+                i++;
+            for (k = 0; k < m->nparams; k++) {
+                if ((int)strlen(m->params[k]) == i - start &&
+                    strncmp(m->params[k], b + start, (size_t)(i - start)) == 0) {
+                    if (k < nargs)
+                        buf_put(&sub, args[k].data ? args[k].data : "",
+                                args[k].len);
+                    matched = 1;
+                    break;
+                }
+            }
+            if (!matched && m->variadic &&
+                i - start == 11 &&
+                strncmp(b + start, "__VA_ARGS__", 11) == 0) {
+                for (k = m->nparams; k < nargs; k++) {
+                    if (k > m->nparams)
+                        buf_putc(&sub, ',');
+                    buf_put(&sub, args[k].data ? args[k].data : "",
+                            args[k].len);
+                }
+                matched = 1;
+            }
+            if (!matched)
+                buf_put(&sub, b + start, i - start);
+            continue;
+        }
+        buf_putc(&sub, c);
+        i++;
+    }
+    asmpp_expand_text(cc, macros, sub.data ? sub.data : "", sub.len, out,
+                      depth + 1);
+    buf_free(&sub);
+}
+
+/* Parse a function-like macro argument list starting at `*pi == '('`. */
+static int asmpp_parse_args(CcState *cc, const char *s, int len, int *pi,
+                            Buf *args, int maxargs)
+{
+    int i = *pi + 1;
+    int depth = 0;
+    int nargs = 0;
+    Buf cur;
+
+    buf_init(&cur);
+    while (i < len) {
+        int c = (unsigned char)s[i];
+        if (c == '"' || c == '\'') {
+            int q = c;
+            buf_putc(&cur, c);
+            i++;
+            while (i < len) {
+                c = (unsigned char)s[i++];
+                buf_putc(&cur, c);
+                if (c == '\\' && i < len)
+                    buf_putc(&cur, (unsigned char)s[i++]);
+                else if (c == q)
+                    break;
+            }
+            continue;
+        }
+        if (c == '(') {
+            depth++;
+            buf_putc(&cur, c);
+            i++;
+            continue;
+        }
+        if (c == ')') {
+            if (depth == 0) {
+                i++;
+                break;
+            }
+            depth--;
+            buf_putc(&cur, c);
+            i++;
+            continue;
+        }
+        if (c == ',' && depth == 0) {
+            if (nargs < maxargs)
+                args[nargs++] = cur;
+            else
+                buf_free(&cur);
+            buf_init(&cur);
+            i++;
+            continue;
+        }
+        buf_putc(&cur, c);
+        i++;
+    }
+    if (nargs < maxargs)
+        args[nargs++] = cur;
+    else
+        buf_free(&cur);
+    (void)cc;
+    *pi = i;
+    return nargs;
+}
+
+static void asmpp_expand_text(CcState *cc, AsmMacro *macros, const char *s,
+                              int len, Buf *out, int depth)
+{
+    int i = 0;
+
+    if (!s || len <= 0)
+        return;
+    if (depth > 32) {
+        buf_put(out, s, len);
+        return;
+    }
+    while (i < len) {
+        int c = (unsigned char)s[i];
+        if (c == '#') {
+            /* Assembly comments are preserved verbatim. */
+            buf_put(out, s + i, len - i);
+            break;
+        }
+        if (c == '"' || c == '\'') {
+            int q = c;
+            buf_putc(out, c);
+            i++;
+            while (i < len) {
+                c = (unsigned char)s[i++];
+                buf_putc(out, c);
+                if (c == '\\' && i < len) {
+                    buf_putc(out, (unsigned char)s[i++]);
+                } else if (c == q) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (asmpp_id_start(c)) {
+            int start = i;
+            AsmMacro *m;
+            while (i < len && asmpp_id_char((unsigned char)s[i]))
+                i++;
+            m = asmpp_find(macros, s + start, i - start);
+            if (m) {
+                int j = i;
+                while (j < len && (s[j] == ' ' || s[j] == '\t'))
+                    j++;
+                if (m->is_function && j < len && s[j] == '(') {
+                    Buf args[16];
+                    int nargs;
+                    int k;
+                    for (k = 0; k < 16; k++)
+                        buf_init(&args[k]);
+                    nargs = asmpp_parse_args(cc, s, len, &j, args, 16);
+                    asmpp_emit_body(cc, macros, m, args, nargs, out, depth);
+                    for (k = 0; k < 16; k++)
+                        buf_free(&args[k]);
+                    i = j;
+                } else if (!m->is_function) {
+                    asmpp_expand_text(cc, macros, m->body ? m->body : "",
+                                      (int)strlen(m->body ? m->body : ""),
+                                      out, depth + 1);
+                } else {
+                    buf_put(out, s + start, i - start);
+                }
+            } else {
+                Macro *cm = NULL;
+                char nm[128];
+                int nl = i - start;
+                if (cc && nl > 0 && nl < (int)sizeof(nm)) {
+                    memcpy(nm, s + start, (size_t)nl);
+                    nm[nl] = 0;
+                    cm = macro_find(cc, nm);
+                }
+                if (cm && !cm->is_function) {
+                    Buf body;
+                    int k;
+                    buf_init(&body);
+                    for (k = 0; k < cm->body.len; k++) {
+                        if (cm->body.data[k].kind == TK_NL ||
+                            cm->body.data[k].kind == TK_EOF)
+                            continue;
+                        spell_append(&body, &cm->body.data[k]);
+                    }
+                    asmpp_expand_text(cc, macros, body.data ? body.data : "",
+                                      body.len, out, depth + 1);
+                    buf_free(&body);
+                } else {
+                    buf_put(out, s + start, i - start);
+                }
+            }
+            continue;
+        }
+        buf_putc(out, c);
+        i++;
+    }
+}
+
+static int asmpp_word_is(const char *s, int len, const char *word)
+{
+    return (int)strlen(word) == len && strncmp(s, word, (size_t)len) == 0;
+}
+
+static void asmpp_define(CcState *cc, AsmMacro **head, const char *s, int len)
+{
+    AsmMacro *m;
+    int i = 0;
+    int nstart;
+    int nlen;
+
+    while (i < len && (s[i] == ' ' || s[i] == '\t'))
+        i++;
+    nstart = i;
+    while (i < len && asmpp_id_char((unsigned char)s[i]))
+        i++;
+    nlen = i - nstart;
+    if (nlen <= 0)
+        return;
+    asmpp_remove(head, s + nstart, nlen);
+    m = (AsmMacro *)cc_alloc(cc, (int)sizeof(AsmMacro));
+    if (!m)
+        return;
+    memset(m, 0, sizeof(*m));
+    m->name = cc_strndup(cc, s + nstart, nlen);
+    if (i < len && s[i] == '(') {
+        m->is_function = 1;
+        i++;
+        while (i < len && m->nparams < 16) {
+            int pstart;
+            while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n'))
+                i++;
+            if (i < len && s[i] == ')') {
+                i++;
+                break;
+            }
+            if (i + 2 < len && s[i] == '.' && s[i + 1] == '.' &&
+                s[i + 2] == '.') {
+                m->variadic = 1;
+                i += 3;
+                while (i < len && s[i] != ')')
+                    i++;
+                if (i < len)
+                    i++;
+                break;
+            }
+            pstart = i;
+            while (i < len && asmpp_id_char((unsigned char)s[i]))
+                i++;
+            if (i > pstart)
+                m->params[m->nparams++] = cc_strndup(cc, s + pstart,
+                                                     i - pstart);
+            while (i < len && (s[i] == ' ' || s[i] == '\t'))
+                i++;
+            if (i < len && s[i] == ',') {
+                i++;
+                continue;
+            }
+            if (i < len && s[i] == ')') {
+                i++;
+                break;
+            }
+        }
+    }
+    while (i < len && (s[i] == ' ' || s[i] == '\t'))
+        i++;
+    m->body = cc_strndup(cc, s + i, len - i);
+    m->next = *head;
+    *head = m;
+}
+
+static void asmpp_expand_defined(CcState *cc, AsmMacro *macros, const char *s,
+                                 int len, Buf *out)
+{
+    int i = 0;
+
+    while (i < len) {
+        int c = (unsigned char)s[i];
+        if (asmpp_id_start(c)) {
+            int start = i;
+            int is_def;
+            while (i < len && asmpp_id_char((unsigned char)s[i]))
+                i++;
+            is_def = asmpp_word_is(s + start, i - start, "defined");
+            if (is_def) {
+                int paren = 0;
+                int nstart;
+                int nend;
+                while (i < len && (s[i] == ' ' || s[i] == '\t'))
+                    i++;
+                if (i < len && s[i] == '(') {
+                    paren = 1;
+                    i++;
+                    while (i < len && (s[i] == ' ' || s[i] == '\t'))
+                        i++;
+                }
+                nstart = i;
+                while (i < len && asmpp_id_char((unsigned char)s[i]))
+                    i++;
+                nend = i;
+                if (paren) {
+                    while (i < len && s[i] != ')')
+                        i++;
+                    if (i < len)
+                        i++;
+                }
+                buf_putc(out, asmpp_defined(cc, macros, s + nstart,
+                                            nend - nstart) ? '1' : '0');
+            } else {
+                buf_put(out, s + start, i - start);
+            }
+            continue;
+        }
+        buf_putc(out, c);
+        i++;
+    }
+}
+
+typedef struct AsmEval {
+    const char *p;
+    CcState *cc;
+    AsmMacro *macros;
+    int depth;
+} AsmEval;
+
+static void ae_ws(AsmEval *e)
+{
+    while (*e->p == ' ' || *e->p == '\t' || *e->p == '\r' || *e->p == '\n')
+        e->p++;
+}
+
+static int64_t ae_cond(AsmEval *e);
+
+static int64_t ae_cc_macro(AsmEval *e, const char *name, int len)
+{
+    char buf[128];
+    Macro *m;
+    Buf body;
+    Buf exp;
+    AsmEval sub;
+    int64_t v = 0;
+    int i;
+
+    if (!e->cc || e->depth > 16 || len <= 0 || len >= (int)sizeof(buf))
+        return 0;
+    memcpy(buf, name, (size_t)len);
+    buf[len] = 0;
+    m = macro_find(e->cc, buf);
+    if (!m || m->is_function)
+        return 0;
+    buf_init(&body);
+    for (i = 0; i < m->body.len; i++) {
+        if (m->body.data[i].kind == TK_NL ||
+            m->body.data[i].kind == TK_EOF)
+            continue;
+        spell_append(&body, &m->body.data[i]);
+    }
+    buf_init(&exp);
+    asmpp_expand_text(e->cc, e->macros, body.data ? body.data : "", body.len,
+                      &exp, 0);
+    sub.p = exp.data ? exp.data : "";
+    sub.cc = e->cc;
+    sub.macros = e->macros;
+    sub.depth = e->depth + 1;
+    v = ae_cond(&sub);
+    buf_free(&body);
+    buf_free(&exp);
+    return v;
+}
+
+static int64_t ae_primary(AsmEval *e)
+{
+    int64_t v = 0;
+
+    ae_ws(e);
+    if (*e->p == '(') {
+        e->p++;
+        v = ae_cond(e);
+        ae_ws(e);
+        if (*e->p == ')')
+            e->p++;
+        return v;
+    }
+    if (*e->p == '\'') {
+        int q;
+        e->p++;
+        q = (unsigned char)*e->p++;
+        if (q == '\\' && *e->p) {
+            int c = (unsigned char)*e->p++;
+            switch (c) {
+            case 'n': q = '\n'; break;
+            case 'r': q = '\r'; break;
+            case 't': q = '\t'; break;
+            case '0': q = 0; break;
+            default: q = c; break;
+            }
+        }
+        if (*e->p == '\'')
+            e->p++;
+        return (int64_t)q;
+    }
+    if ((*e->p >= '0' && *e->p <= '9')) {
+        int base = 10;
+        if (e->p[0] == '0' && (e->p[1] == 'x' || e->p[1] == 'X')) {
+            base = 16;
+            e->p += 2;
+        } else if (e->p[0] == '0' && (e->p[1] == 'b' || e->p[1] == 'B')) {
+            base = 2;
+            e->p += 2;
+        } else if (e->p[0] == '0') {
+            base = 8;
+        }
+        for (;;) {
+            int d;
+            int c = (unsigned char)*e->p;
+            if (c >= '0' && c <= '9')
+                d = c - '0';
+            else if (c >= 'a' && c <= 'f')
+                d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F')
+                d = c - 'A' + 10;
+            else
+                break;
+            if (d >= base)
+                break;
+            v = v * base + d;
+            e->p++;
+        }
+        while ((*e->p >= 'a' && *e->p <= 'z') ||
+               (*e->p >= 'A' && *e->p <= 'Z'))
+            e->p++;
+        return v;
+    }
+    if (asmpp_id_start((unsigned char)*e->p)) {
+        const char *name = e->p;
+        while (asmpp_id_char((unsigned char)*e->p))
+            e->p++;
+        return ae_cc_macro(e, name, (int)(e->p - name));
+    }
+    if (*e->p) {
+        e->p++;
+    }
+    return v;
+}
+
+static int64_t ae_unary(AsmEval *e)
+{
+    ae_ws(e);
+    if (*e->p == '!') {
+        e->p++;
+        return !ae_unary(e);
+    }
+    if (*e->p == '~') {
+        e->p++;
+        return ~ae_unary(e);
+    }
+    if (*e->p == '-') {
+        e->p++;
+        return -ae_unary(e);
+    }
+    if (*e->p == '+') {
+        e->p++;
+        return ae_unary(e);
+    }
+    return ae_primary(e);
+}
+
+static int64_t ae_mul(AsmEval *e)
+{
+    int64_t v = ae_unary(e);
+    for (;;) {
+        ae_ws(e);
+        if (*e->p == '*') {
+            e->p++;
+            v *= ae_unary(e);
+        } else if (*e->p == '/') {
+            int64_t r;
+            e->p++;
+            r = ae_unary(e);
+            v = r ? v / r : 0;
+        } else if (*e->p == '%') {
+            int64_t r;
+            e->p++;
+            r = ae_unary(e);
+            v = r ? v % r : 0;
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_add(AsmEval *e)
+{
+    int64_t v = ae_mul(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '+' && e->p[1] != '+') {
+            e->p++;
+            v += ae_mul(e);
+        } else if (e->p[0] == '-' && e->p[1] != '-') {
+            e->p++;
+            v -= ae_mul(e);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_shift(AsmEval *e)
+{
+    int64_t v = ae_add(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '<' && e->p[1] == '<') {
+            e->p += 2;
+            v <<= (ae_add(e) & 31);
+        } else if (e->p[0] == '>' && e->p[1] == '>') {
+            e->p += 2;
+            v >>= (ae_add(e) & 31);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_rel(AsmEval *e)
+{
+    int64_t v = ae_shift(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '<' && e->p[1] == '=') {
+            e->p += 2;
+            v = v <= ae_shift(e);
+        } else if (e->p[0] == '>' && e->p[1] == '=') {
+            e->p += 2;
+            v = v >= ae_shift(e);
+        } else if (e->p[0] == '<' && e->p[1] != '<') {
+            e->p++;
+            v = v < ae_shift(e);
+        } else if (e->p[0] == '>' && e->p[1] != '>') {
+            e->p++;
+            v = v > ae_shift(e);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_eq(AsmEval *e)
+{
+    int64_t v = ae_rel(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '=' && e->p[1] == '=') {
+            e->p += 2;
+            v = v == ae_rel(e);
+        } else if (e->p[0] == '!' && e->p[1] == '=') {
+            e->p += 2;
+            v = v != ae_rel(e);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_band(AsmEval *e)
+{
+    int64_t v = ae_eq(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '&' && e->p[1] != '&') {
+            e->p++;
+            v &= ae_eq(e);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_bxor(AsmEval *e)
+{
+    int64_t v = ae_band(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '^') {
+            e->p++;
+            v ^= ae_band(e);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_bor(AsmEval *e)
+{
+    int64_t v = ae_bxor(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '|' && e->p[1] != '|') {
+            e->p++;
+            v |= ae_bxor(e);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_land(AsmEval *e)
+{
+    int64_t v = ae_bor(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '&' && e->p[1] == '&') {
+            int64_t r;
+            e->p += 2;
+            r = ae_bor(e);
+            v = (v != 0) && (r != 0);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_lor(AsmEval *e)
+{
+    int64_t v = ae_land(e);
+    for (;;) {
+        ae_ws(e);
+        if (e->p[0] == '|' && e->p[1] == '|') {
+            int64_t r;
+            e->p += 2;
+            r = ae_land(e);
+            v = (v != 0) || (r != 0);
+        } else {
+            return v;
+        }
+    }
+}
+
+static int64_t ae_cond(AsmEval *e)
+{
+    int64_t c = ae_lor(e);
+    ae_ws(e);
+    if (*e->p == '?') {
+        int64_t a;
+        int64_t b;
+        e->p++;
+        a = ae_cond(e);
+        ae_ws(e);
+        if (*e->p == ':')
+            e->p++;
+        b = ae_cond(e);
+        return c ? a : b;
+    }
+    return c;
+}
+
+static int asmpp_eval_if(CcState *cc, AsmMacro *macros, const char *expr)
+{
+    Buf def;
+    Buf exp;
+    AsmEval e;
+    int v;
+
+    buf_init(&def);
+    asmpp_expand_defined(cc, macros, expr, (int)strlen(expr), &def);
+    buf_init(&exp);
+    asmpp_expand_text(cc, macros, def.data ? def.data : "", def.len, &exp, 0);
+    e.p = exp.data ? exp.data : "";
+    e.cc = cc;
+    e.macros = macros;
+    e.depth = 0;
+    v = (int)ae_cond(&e);
+    buf_free(&def);
+    buf_free(&exp);
+    return v;
+}
+
+static void asmpp_process(CcState *cc, AsmMacro **macros, const char *path,
+                          const char *display, const char *text, int len,
+                          Buf *out, int depth);
+
+static void asmpp_include(CcState *cc, AsmMacro **macros, const char *path,
+                          const char *display, const char *rest, Buf *out,
+                          int depth)
+{
+    Buf exp;
+    const char *s;
+    int quoted = 0;
+    char name[512];
+    int n = 0;
+    char *resolved;
+    char *text = NULL;
+    int len = 0;
+
+    buf_init(&exp);
+    asmpp_expand_text(cc, *macros, rest, (int)strlen(rest), &exp, 0);
+    s = exp.data ? exp.data : "";
+    while (*s == ' ' || *s == '\t')
+        s++;
+    if (*s == '"') {
+        quoted = 1;
+        s++;
+        while (*s && *s != '"' && n < (int)sizeof(name) - 1)
+            name[n++] = *s++;
+    } else if (*s == '<') {
+        s++;
+        while (*s && *s != '>' && n < (int)sizeof(name) - 1)
+            name[n++] = *s++;
+    }
+    name[n] = 0;
+    buf_free(&exp);
+    if (!n) {
+        cc_error(cc, display, 1, 1, "#include requires a file name");
+        return;
+    }
+    resolved = resolve_header_path(cc, path, name, quoted);
+    if (!resolved ||
+        !read_whole_file(cc, resolved, &text, &len)) {
+        cc_error(cc, display, 1, 1, "cannot open assembly include '%s'", name);
+        return;
+    }
+    asmpp_process(cc, macros, resolved, name, text, len, out, depth + 1);
+}
+
+static void asmpp_process(CcState *cc, AsmMacro **macros, const char *path,
+                          const char *display, const char *text, int len,
+                          Buf *out, int depth)
+{
+    typedef struct AsmCond {
+        int parent;
+        int active;
+        int seen;
+    } AsmCond;
+    AsmCond conds[64];
+    int ncond = 0;
+    int i = 0;
+    int lineno = 0;
+
+    if (depth > CC_MAX_INCLUDE_DEPTH) {
+        cc_error(cc, display, 1, 1, "assembly #include nested too deeply");
+        return;
+    }
+    while (i < len) {
+        Buf line;
+        int active;
+        const char *s;
+        int n;
+
+        buf_init(&line);
+        lineno++;
+        while (i < len) {
+            int c = (unsigned char)text[i++];
+            if (c == '\n') {
+                int k = line.len;
+                if (k > 0 && line.data[k - 1] == '\r')
+                    k--;
+                if (k > 0 && line.data[k - 1] == '\\') {
+                    line.len = k - 1;
+                    if (line.data)
+                        line.data[line.len] = '\0';
+                    continue;
+                }
+                break;
+            }
+            buf_putc(&line, c);
+        }
+        if (line.len > 0 && line.data[line.len - 1] == '\r') {
+            line.len--;
+            if (line.data)
+                line.data[line.len] = '\0';
+        }
+        active = (ncond == 0) ? 1 : conds[ncond - 1].active;
+        s = line.data ? line.data : "";
+        n = line.len;
+        {
+            int k = 0;
+            while (k < n && (s[k] == ' ' || s[k] == '\t'))
+                k++;
+            if (k < n && s[k] == '#') {
+                int dstart;
+                int dlen;
+                const char *rest;
+                k++;
+                while (k < n && (s[k] == ' ' || s[k] == '\t'))
+                    k++;
+                dstart = k;
+                while (k < n && asmpp_id_char((unsigned char)s[k]))
+                    k++;
+                dlen = k - dstart;
+                rest = s + k;
+                while (*rest == ' ' || *rest == '\t')
+                    rest++;
+                if (asmpp_word_is(s + dstart, dlen, "ifdef") ||
+                    asmpp_word_is(s + dstart, dlen, "ifndef")) {
+                    int is_ifndef =
+                        asmpp_word_is(s + dstart, dlen, "ifndef");
+                    int j = k;
+                    int nstart;
+                    int defined;
+                    while (j < n && (s[j] == ' ' || s[j] == '\t'))
+                        j++;
+                    nstart = j;
+                    while (j < n && asmpp_id_char((unsigned char)s[j]))
+                        j++;
+                    defined = asmpp_defined(cc, *macros, s + nstart,
+                                            j - nstart);
+                    if (ncond < 64) {
+                        AsmCond *c = &conds[ncond++];
+                        c->parent = active;
+                        c->active = active && (is_ifndef ? !defined : defined);
+                        c->seen = c->active;
+                    }
+                } else if (asmpp_word_is(s + dstart, dlen, "if")) {
+                    int v = active ? asmpp_eval_if(cc, *macros, rest) : 0;
+                    if (ncond < 64) {
+                        AsmCond *c = &conds[ncond++];
+                        c->parent = active;
+                        c->active = active && v != 0;
+                        c->seen = c->active;
+                    }
+                } else if (asmpp_word_is(s + dstart, dlen, "elif")) {
+                    if (ncond > 0) {
+                        AsmCond *c = &conds[ncond - 1];
+                        int v = (c->parent && !c->seen)
+                                    ? asmpp_eval_if(cc, *macros, rest) : 0;
+                        c->active = c->parent && !c->seen && v != 0;
+                        if (v)
+                            c->seen = 1;
+                    }
+                } else if (asmpp_word_is(s + dstart, dlen, "else")) {
+                    if (ncond > 0) {
+                        AsmCond *c = &conds[ncond - 1];
+                        c->active = c->parent && !c->seen;
+                        c->seen = 1;
+                    }
+                } else if (asmpp_word_is(s + dstart, dlen, "endif")) {
+                    if (ncond > 0)
+                        ncond--;
+                } else if (active && asmpp_word_is(s + dstart, dlen,
+                                                    "define")) {
+                    asmpp_define(cc, macros, rest, (int)strlen(rest));
+                } else if (active && asmpp_word_is(s + dstart, dlen,
+                                                    "undef")) {
+                    int j = k;
+                    int nstart;
+                    while (j < n && (s[j] == ' ' || s[j] == '\t'))
+                        j++;
+                    nstart = j;
+                    while (j < n && asmpp_id_char((unsigned char)s[j]))
+                        j++;
+                    asmpp_remove(macros, s + nstart, j - nstart);
+                } else if (active && asmpp_word_is(s + dstart, dlen,
+                                                    "include")) {
+                    asmpp_include(cc, macros, path, display, rest, out,
+                                  depth);
+                } else if (active && asmpp_word_is(s + dstart, dlen,
+                                                    "error")) {
+                    cc_error(cc, display, lineno, 1, "%s",
+                             *rest ? rest : "#error");
+                } else if (active && asmpp_word_is(s + dstart, dlen,
+                                                    "warning")) {
+                    cc_warn(cc, display, lineno, 1, "%s",
+                            *rest ? rest : "#warning");
+                } else if (active && *rest && dlen > 0 &&
+                           !asmpp_word_is(s + dstart, dlen, "line") &&
+                           !asmpp_word_is(s + dstart, dlen, "pragma")) {
+                    /* Unknown directive: keep it as an assembly comment. */
+                    buf_put(out, line.data ? line.data : "", line.len);
+                    buf_putc(out, '\n');
+                }
+            } else if (active) {
+                AsmMacro *m = *macros;
+                asmpp_expand_text(cc, m, s, n, out, 0);
+                buf_putc(out, '\n');
+            }
+        }
+        buf_free(&line);
+    }
+    if (ncond != 0)
+        cc_error(cc, display, lineno, 1, "unterminated conditional directive");
+}
+
+int cc_parse_asm_file(CcState *cc, const char *path, const char *display_name,
+                      int preprocess)
+{
+    char *text = NULL;
+    int len = 0;
+    const char *name;
+
+    if (!cc || !path)
+        return -1;
+    name = display_name ? display_name : path;
+    if (!read_whole_file(cc, path, &text, &len)) {
+        cc_error(cc, name, 1, 1, "cannot open assembly file '%s'", path);
+        return -1;
+    }
+    if (!preprocess)
+        return cc_add_top_asm(cc, text, name, 1, -1);
+    {
+        Buf out;
+        AsmMacro *macros = NULL;
+        int rc;
+        buf_init(&out);
+        /* The compiler targets 32-bit x86 even when the host running the
+         * assembler frontend is x86-64. */
+        asmpp_define(cc, &macros, "__i386__ 1", 10);
+        asmpp_define(cc, &macros, "__i386 1", 9);
+        asmpp_define(cc, &macros, "i386 1", 6);
+        asmpp_define(cc, &macros, "__ELF__ 1", 9);
+        asmpp_define(cc, &macros, "__MINICC__ 1", 12);
+        asmpp_process(cc, &macros, name, name, text, len, &out, 0);
+        rc = cc_add_top_asm(cc, out.data ? out.data : "", name, 1, -1);
+        buf_free(&out);
+        return rc;
+    }
+}
+
 
 /* ------------------------------------------------------------------ */
 /* Translation-unit isolation (M13a)                                   */

@@ -68,6 +68,42 @@ void emit32(CgGen *g, unsigned int v)
     emit8(g, (v >> 24) & 0xFFu);
 }
 
+/* M19a: emit one byte into an arbitrary output section.  `.bss` only advances
+ * its logical size; the other sections append to their Buf. */
+void cg_emit_sec8(CgGen *g, int sec, unsigned int v)
+{
+    if (!g || !g->out)
+        return;
+    switch (sec) {
+    case CG_SEC_RODATA:
+        buf_putc(&g->out->rodata, (int)(v & 0xFFu));
+        break;
+    case CG_SEC_DATA:
+        buf_putc(&g->out->data, (int)(v & 0xFFu));
+        break;
+    case CG_SEC_BSS:
+        g->out->bss_size++;
+        break;
+    case CG_SEC_TEXT:
+    default:
+        buf_putc(&g->out->text, (int)(v & 0xFFu));
+        break;
+    }
+}
+
+int cg_sec_len(CgGen *g, int sec)
+{
+    if (!g || !g->out)
+        return 0;
+    switch (sec) {
+    case CG_SEC_RODATA: return g->out->rodata.len;
+    case CG_SEC_DATA:   return g->out->data.len;
+    case CG_SEC_BSS:    return g->out->bss_size;
+    case CG_SEC_TEXT:
+    default:            return g->out->text.len;
+    }
+}
+
 static void write32_at(char *p, unsigned int v)
 {
     p[0] = (char)(v & 0xFFu);
@@ -3172,6 +3208,18 @@ static int cg_name_depth(CgName *head, int label)
     return 0;
 }
 
+/* M19a: resolve a C label name used by `asm goto` (or a top-level asm jump)
+ * to the same per-function label id that ND_GOTO / ND_LABEL use. */
+int cg_lookup_c_label(CgGen *g, const char *name)
+{
+    int id;
+
+    if (!g || !g->fn || !name)
+        return -1;
+    id = cg_name_label(&g->fn->names, name, &g->next_label);
+    return id;
+}
+
 /* Track how many VLA-declaring blocks enclose each label so a `goto` can
  * unwind the dynamic stack allocations it jumps out of (M7d). */
 static void cg_assign_labels_node(CgName **names, Node *n, int *next_id,
@@ -3355,487 +3403,6 @@ static void cg_gen_switch(CgGen *g, Node *n)
     g->fn->breaks = br.prev;
     cg_place_label(g, end_lab);
     free_cases(cases);
-}
-
-/* ------------------------------------------------------------------ */
-/* M17b: GNU extended inline assembly                                  */
-/* ------------------------------------------------------------------ */
-
-typedef struct AsmLabFix {
-    int label;
-    int patch;
-} AsmLabFix;
-
-static int asm_ws(int c)
-{
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f';
-}
-
-static int asm_regnum(const char *s)
-{
-    static const char *const r32[8] = {
-        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"
-    };
-    static const char *const r16[8] = {
-        "ax", "cx", "dx", "bx", "sp", "bp", "si", "di"
-    };
-    int i;
-
-    if (!s || s[0] != '%')
-        return -1;
-    s++;
-    for (i = 0; i < 8; i++)
-        if (strcmp(s, r32[i]) == 0 || strcmp(s, r16[i]) == 0)
-            return i;
-    return -1;
-}
-
-static int asm_op_index(Node *n, const char *s)
-{
-    int i;
-
-    if (!s || s[0] != '%' || s[1] < '0' || s[1] > '9' || s[2])
-        return -1;
-    i = s[1] - '0';
-    return i < n->asm_nops ? i : -1;
-}
-
-static int asm_op_reg(Node *n, const char *s)
-{
-    int i = asm_op_index(n, s);
-    if (i >= 0)
-        return n->asm_ops[i].reg;
-    return asm_regnum(s);
-}
-
-static int asm_op_is_mem(Node *n, const char *s)
-{
-    int i = asm_op_index(n, s);
-    return i >= 0 && n->asm_ops[i].is_mem;
-}
-
-static int asm_mem_reg(Node *n, const char *s)
-{
-    int i;
-
-    if (s && s[0] == '(' && s[1] == '%' && s[2] >= '0' && s[2] <= '9' &&
-        s[3] == ')') {
-        i = s[2] - '0';
-        return i < n->asm_nops ? n->asm_ops[i].reg : -1;
-    }
-    i = asm_op_index(n, s);
-    if (i >= 0 && n->asm_ops[i].is_mem)
-        return n->asm_ops[i].reg;
-    return -1;
-}
-
-static unsigned int asm_imm(const char *s)
-{
-    if (!s || *s != '$')
-        return 0;
-    s++;
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
-        return (unsigned int)strtoul(s + 2, NULL, 16);
-    return (unsigned int)strtoul(s, NULL, 10);
-}
-
-static int asm_label_ref(const char *s)
-{
-    int v;
-
-    if (!s || *s != '$')
-        return -1;
-    s++;
-    if (*s < '0' || *s > '9')
-        return -1;
-    v = 0;
-    while (*s >= '0' && *s <= '9')
-        v = v * 10 + (*s++ - '0');
-    return *s == 'f' && s[1] == 0 ? v : -1;
-}
-
-static int asm_seg(const char *s)
-{
-    static const char *const seg[6] = {
-        "%es", "%cs", "%ss", "%ds", "%fs", "%gs"
-    };
-    int i;
-
-    for (i = 0; i < 6; i++)
-        if (s && strcmp(s, seg[i]) == 0)
-            return i;
-    return -1;
-}
-
-static int asm_cr(const char *s)
-{
-    if (s && s[0] == '%' && s[1] == 'c' && s[2] == 'r' &&
-        s[3] >= '0' && s[3] <= '9' && s[4] == 0)
-        return s[3] - '0';
-    return -1;
-}
-
-static void asm_modrm(CgGen *g, int mod, int reg, int rm)
-{
-    emit8(g, (unsigned int)((mod << 6) | ((reg & 7) << 3) | (rm & 7)));
-}
-
-static void asm_mov_slot_reg(CgGen *g, int dst, int slot)
-{
-    emit8(g, 0x8B);                 /* mov dst, [ebp+slot] */
-    emit8(g, (unsigned int)(0x85 | (dst << 3)));
-    emit32(g, (unsigned int)slot);
-}
-
-static void asm_mov_reg_slot(CgGen *g, int src, int slot)
-{
-    emit8(g, 0x89);                 /* mov [ebp+slot], src */
-    emit8(g, (unsigned int)(0x85 | (src << 3)));
-    emit32(g, (unsigned int)slot);
-}
-
-static char *asm_trim(char *s)
-{
-    int n;
-
-    while (*s && asm_ws((unsigned char)*s))
-        s++;
-    n = (int)strlen(s);
-    while (n > 0 && asm_ws((unsigned char)s[n - 1]))
-        s[--n] = 0;
-    return s;
-}
-
-static void asm_emit_insn(CgGen *g, Node *n, char *text, AsmLabFix *fix,
-                          int *nfix)
-{
-    char *p = text;
-    char *m;
-    char *ops[3];
-    int nops = 0;
-    int reg, cr, seg, lab;
-    unsigned int imm;
-
-    if (text[0] >= '0' && text[0] <= '9') {
-        char *e = text;
-        while (*e >= '0' && *e <= '9')
-            e++;
-        if (*e == ':' && e[1] == 0) {
-            int i;
-            lab = (int)strtoul(text, NULL, 10);
-            for (i = 0; i < *nfix; i++)
-                if (fix[i].label == lab)
-                    cg_add_fix(g, CG_SEC_TEXT, fix[i].patch, CG_FIX_ABS32,
-                               CG_TGT_TEXT, g->out->text.len, 0, NULL, 0);
-            return;
-        }
-    }
-
-    while (*p && !asm_ws((unsigned char)*p))
-        p++;
-    m = text;
-    if (*p)
-        *p++ = 0;
-    while (*p && nops < 3) {
-        while (*p == ',' || asm_ws((unsigned char)*p))
-            p++;
-        if (!*p)
-            break;
-        ops[nops++] = p;
-        while (*p && *p != ',')
-            p++;
-        if (*p)
-            *p++ = 0;
-        asm_trim(ops[nops - 1]);
-    }
-
-    {
-        static const struct {
-            const char *name;
-            unsigned char b0;
-            unsigned char b1;
-        } simple[] = {
-            { "cli", 0xFA, 0 },    { "sti", 0xFB, 0 },
-            { "hlt", 0xF4, 0 },    { "cld", 0xFC, 0 },
-            { "pushf", 0x9C, 0 },  { "pushfl", 0x9C, 0 },
-            { "popf", 0x9D, 0 },   { "popfl", 0x9D, 0 },
-            { "pause", 0xF3, 0x90 }, { "fninit", 0xDB, 0xE3 },
-            { "fnclex", 0xDB, 0xE2 }, { "cpuid", 0x0F, 0xA2 },
-            { "rdtsc", 0x0F, 0x31 }, { "rdmsr", 0x0F, 0x32 },
-            { "wrmsr", 0x0F, 0x30 }, { "outb", 0xEE, 0x00 }
-        };
-        int i;
-
-        for (i = 0; i < (int)(sizeof(simple) / sizeof(simple[0])); i++) {
-            if (strcmp(m, simple[i].name) == 0) {
-                emit8(g, simple[i].b0);
-                if (simple[i].b1)
-                    emit8(g, simple[i].b1);
-                return;
-            }
-        }
-    }
-    if (strcmp(m, "rep") == 0 && nops == 1 && strcmp(ops[0], "movsl") == 0) {
-        emit8(g, 0xF3); emit8(g, 0xA5); return;
-    }
-    if (strcmp(m, "inb") == 0) {
-        emit8(g, 0xEC);
-        if (n->asm_nouts > 0 && n->asm_ops[0].width > 1) {
-            emit8(g, 0x0F); emit8(g, 0xB6); emit8(g, 0xC0); /* movzx eax, al */
-        }
-        return;
-    }
-
-    {
-        static const struct {
-            const char *name;
-            unsigned char b0;
-            unsigned char b1;
-            unsigned char modrm_reg;
-        } memop[] = {
-            { "fnstcw", 0xD9, 0x00, 7 }, { "fldcw", 0xD9, 0x00, 5 },
-            { "lgdt", 0x0F, 0x01, 2 },   { "lidt", 0x0F, 0x01, 3 },
-            { "invlpg", 0x0F, 0x01, 7 }, { "fsave", 0x9B, 0xDD, 6 },
-            { "frstor", 0xDD, 0x00, 4 }
-        };
-        int i;
-
-        for (i = 0; i < (int)(sizeof(memop) / sizeof(memop[0])); i++) {
-            if (strcmp(m, memop[i].name) != 0)
-                continue;
-            reg = asm_mem_reg(n, nops > 0 ? ops[0] : "");
-            if (reg < 0)
-                goto bad_operand;
-            emit8(g, memop[i].b0);
-            if (memop[i].b1)
-                emit8(g, memop[i].b1);
-            asm_modrm(g, 0, memop[i].modrm_reg, reg);
-            return;
-        }
-    }
-    if (strcmp(m, "ltr") == 0) {
-        if (nops > 0 && asm_op_is_mem(n, ops[0])) {
-            reg = asm_mem_reg(n, ops[0]);
-            emit8(g, 0x0F); emit8(g, 0x00); asm_modrm(g, 0, 3, reg); return;
-        }
-        reg = asm_op_reg(n, nops > 0 ? ops[0] : "");
-        if (reg < 0) goto bad_operand;
-        emit8(g, 0x0F); emit8(g, 0x00); asm_modrm(g, 3, 3, reg); return;
-    }
-
-    if (strcmp(m, "mov") == 0 || strcmp(m, "movl") == 0) {
-        if (nops < 2) goto bad_operand;
-        cr = asm_cr(ops[0]);
-        if (cr >= 0) {
-            reg = asm_op_reg(n, ops[1]);
-            if (reg < 0) goto bad_operand;
-            emit8(g, 0x0F); emit8(g, 0x20); asm_modrm(g, 3, cr, reg); return;
-        }
-        cr = asm_cr(ops[1]);
-        if (cr >= 0) {
-            reg = asm_op_reg(n, ops[0]);
-            if (reg < 0) goto bad_operand;
-            emit8(g, 0x0F); emit8(g, 0x22); asm_modrm(g, 3, cr, reg); return;
-        }
-        goto bad_operand;
-    }
-    if (strcmp(m, "movw") == 0) {
-        if (nops < 2) goto bad_operand;
-        if (ops[0][0] == '$') {
-            reg = asm_op_reg(n, ops[1]);
-            if (reg < 0) goto bad_operand;
-            imm = asm_imm(ops[0]);
-            emit8(g, 0x66); emit8(g, (unsigned int)(0xB8 + reg));
-            emit8(g, imm & 0xFF); emit8(g, (imm >> 8) & 0xFF); return;
-        }
-        reg = asm_op_reg(n, ops[0]);
-        seg = asm_seg(ops[1]);
-        if (reg < 0 || seg < 0) goto bad_operand;
-        emit8(g, 0x8E); asm_modrm(g, 3, seg, reg); return;
-    }
-    if (strcmp(m, "ljmp") == 0) {
-        if (nops < 2) goto bad_operand;
-        lab = asm_label_ref(ops[1]);
-        if (lab < 0) goto bad_operand;
-        seg = (int)(asm_imm(ops[0]) & 0xFFFFu);
-        emit8(g, 0xEA);
-        if (*nfix < 8) {
-            fix[*nfix].label = lab;
-            fix[*nfix].patch = g->out->text.len;
-            (*nfix)++;
-        }
-        emit32(g, 0);
-        emit8(g, (unsigned int)(seg & 0xFF));
-        emit8(g, (unsigned int)((seg >> 8) & 0xFF));
-        return;
-    }
-    if (m[0] == 'p' && (strcmp(m, "push") == 0 ||
-                        strcmp(m, "pushl") == 0 ||
-                        strcmp(m, "pop") == 0 ||
-                        strcmp(m, "popl") == 0)) {
-        reg = asm_op_reg(n, nops > 0 ? ops[0] : "");
-        if (reg < 0) goto bad_operand;
-        emit8(g, (unsigned int)((m[1] == 'u' ? 0x50 : 0x58) + reg));
-        return;
-    }
-
-    cg_err(g, n, "unsupported inline assembly instruction '%s'", m);
-    return;
-
-bad_operand:
-    cg_err(g, n, "unsupported operand in inline assembly '%s'", m);
-}
-
-static void cg_gen_asm(CgGen *g, Node *n)
-{
-    static const int order[6] = { 0, 1, 2, 3, 6, 7 };
-    int used[8];
-    int outused[8];
-    int push, i, k;
-    AsmLabFix fix[8];
-    int nfix = 0;
-    const char *tmpl = n->asm_text ? n->asm_text : "";
-
-    memset(used, 0, sizeof(used));
-    memset(outused, 0, sizeof(outused));
-
-    for (i = 0; i < n->asm_nops; i++) {
-        AsmOperand *op = &n->asm_ops[i];
-        const char *c = op->cons;
-        int fixed = -1, hasr = 0, hasm = 0;
-
-        op->is_out = 0;
-        for (; *c == '=' || *c == '+' || *c == '&'; c++) {
-            if (*c == '=')
-                op->is_out = 1;
-            if (*c == '+')
-                op->is_out = 1;
-        }
-        for (; *c; c++) {
-            switch (*c) {
-            case 'a': fixed = 0; break;
-            case 'c': fixed = 1; break;
-            case 'd': fixed = 2; break;
-            case 'b': fixed = 3; break;
-            case 'S': fixed = 6; break;
-            case 'D': fixed = 7; break;
-            case 'r': hasr = 1; break;
-            case 'm': hasm = 1; break;
-            default: break;
-            }
-        }
-        if (fixed >= 0)
-            hasr = 1;
-        op->is_mem = hasm && !hasr;
-        op->reg = fixed;
-        if (fixed >= 0) {
-            if (op->is_out && outused[fixed])
-                cg_err(g, n, "inline assembly register conflict");
-            if (op->is_out)
-                outused[fixed] = 1;
-            used[fixed] = 1;
-        }
-    }
-
-    for (i = 0; i < n->asm_nops; i++) {
-        AsmOperand *op = &n->asm_ops[i];
-        if (op->reg >= 0)
-            continue;
-        for (k = 0; k < 6; k++) {
-            if (!used[order[k]]) {
-                op->reg = order[k];
-                used[order[k]] = 1;
-                break;
-            }
-        }
-        if (op->reg < 0)
-            cg_err(g, n, "inline assembly has no free register");
-    }
-
-    push = strstr(tmpl, "cpuid") != NULL || strstr(tmpl, "rep movs") != NULL;
-    for (i = 0; i < n->asm_nops; i++) {
-        int r = n->asm_ops[i].reg;
-        if (r == 3 || r == 6 || r == 7)
-            push = 1;
-    }
-
-    /* 1. Evaluate inputs (and every memory address) into frame slots. */
-    for (i = 0; i < n->asm_nops; i++) {
-        AsmOperand *op = &n->asm_ops[i];
-        int is_in = !op->is_out || strchr(op->cons, '+') != NULL;
-        if (!op->is_mem && !is_in)
-            continue;
-        if (op->is_mem)
-            cg_gen_addr(g, op->expr);
-        else
-            cg_gen_expr(g, op->expr);
-        emit_mov_ebp_disp_eax(g, op->slot);
-    }
-
-    /* 2. Preserve callee-saved registers. */
-    if (push) {
-        emit8(g, 0x53); emit8(g, 0x56); emit8(g, 0x57);
-    }
-
-    /* 3. Load every input/read-write/memory operand register. */
-    for (i = 0; i < n->asm_nops; i++) {
-        AsmOperand *op = &n->asm_ops[i];
-        int is_in = !op->is_out || strchr(op->cons, '+') != NULL;
-        if (op->reg >= 0 && (op->is_mem || is_in))
-            asm_mov_slot_reg(g, op->reg, op->slot);
-    }
-
-    /* 4. Emit the instruction template. */
-    {
-        const char *s = tmpl;
-        while (*s) {
-            char line[512];
-            int len = 0;
-            while (*s && (asm_ws((unsigned char)*s) || *s == ';'))
-                s++;
-            if (!*s)
-                break;
-            while (*s && *s != ';' && *s != '\n') {
-                if (len < (int)sizeof(line) - 1)
-                    line[len++] = *s;
-                s++;
-            }
-            line[len] = 0;
-            asm_trim(line);
-            if (line[0])
-                asm_emit_insn(g, n, line, fix, &nfix);
-        }
-    }
-
-    /* 5. Save register outputs into their frame slots. */
-    for (i = 0; i < n->asm_nops; i++) {
-        AsmOperand *op = &n->asm_ops[i];
-        if (op->is_out && !op->is_mem && op->reg >= 0)
-            asm_mov_reg_slot(g, op->reg, op->slot);
-    }
-
-    /* 6. Restore callee-saved registers. */
-    if (push) {
-        emit8(g, 0x5F); emit8(g, 0x5E); emit8(g, 0x5B);
-    }
-
-    /* 7. Commit register outputs through their lvalue addresses. */
-    for (i = 0; i < n->asm_nops; i++) {
-        AsmOperand *op = &n->asm_ops[i];
-        if (!op->is_out || op->is_mem)
-            continue;
-        cg_gen_addr(g, op->expr);
-        emit_push_eax(g);
-        asm_mov_slot_reg(g, 1, op->slot);   /* ecx = value */
-        emit_pop_eax(g);
-        if (op->width == 1) {
-            emit8(g, 0x88); emit8(g, 0x08);         /* mov [eax], cl */
-        } else if (op->width == 2) {
-            emit8(g, 0x66); emit8(g, 0x89); emit8(g, 0x08);
-        } else {
-            emit8(g, 0x89); emit8(g, 0x08);         /* mov [eax], ecx */
-        }
-    }
 }
 
 static void cg_gen_stmt(CgGen *g, Node *n)
@@ -4382,6 +3949,25 @@ static CgSymLoc *cg_add_sym_loc(CgGen *g, Sym *s, int sec, int off)
     loc->next = g->out->syms;
     g->out->syms = loc;
     cg_sym_index_insert(g->out, loc);
+    return loc;
+}
+
+/* M19a: register (or update) a symbol definition from top-level assembly. */
+CgSymLoc *cg_define_sym(CgGen *g, Sym *sym, int sec, int off, int size)
+{
+    CgSymLoc *loc;
+
+    if (!g || !g->out || !sym)
+        return NULL;
+    loc = cg_find_sym(g->out, sym);
+    if (!loc)
+        loc = cg_add_sym_loc(g, sym, sec, off);
+    if (!loc)
+        return NULL;
+    loc->sec = sec;
+    loc->off = off;
+    if (size > 0)
+        loc->size = size;
     return loc;
 }
 
@@ -5091,6 +4677,8 @@ int cg_generate(CcState *cc, CgOutput *out)
     cg_build_string_pool(&g);
     if (!g.failed)
         cg_emit_global_inits(&g);
+    if (!g.failed)
+        cg_gen_top_asms(&g);
 
     for (s = cc->globals; s && !g.failed; s = s->next_global) {
         if (s->kind == SYM_FUNC && s->is_defined && s->body && !s->is_rt)

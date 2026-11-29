@@ -170,11 +170,20 @@ void *cc_alloc(CcState *cc, int size)
     if (!blk || blk->used + size > blk->cap) {
         int cap = size > 8192 ? size : 8192;
         blk = (ArenaBlock *)calloc(1, sizeof(ArenaBlock));
-        if (!blk)
+        if (!blk) {
+            cc_error(cc, cc->cur_file ? cc->cur_file : "<memory>",
+                     cc->cur_line ? cc->cur_line : 1,
+                     cc->cur_col ? cc->cur_col : 1,
+                     "arena allocation failed (%d bytes)", size);
             return NULL;
+        }
         blk->data = (char *)calloc(1, (size_t)cap);
         if (!blk->data) {
             free(blk);
+            cc_error(cc, cc->cur_file ? cc->cur_file : "<memory>",
+                     cc->cur_line ? cc->cur_line : 1,
+                     cc->cur_col ? cc->cur_col : 1,
+                     "arena data allocation failed (%d bytes)", cap);
             return NULL;
         }
         blk->cap = cap;

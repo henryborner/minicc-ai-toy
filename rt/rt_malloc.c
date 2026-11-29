@@ -13,10 +13,11 @@
 #include "rt_syscall.h"
 
 #define RT_HEAP_BASE  0x00500000u
-/* M12c: the kernel grows user heaps up to HEAP_VIRT_MAX (0x05400000), so
- * allow a 64 MiB heap here instead of the legacy M2-era 2 MiB cap.  Large
- * self-hosted compilations (e.g. the full ISO C23 audit) peak above 2 MiB. */
-#define RT_HEAP_LIMIT 0x04500000u
+/* M12c/M19c: the kernel grows user heaps up to HEAP_VIRT_MAX (0x05400000),
+ * so use the whole window instead of the legacy M2-era 2 MiB cap.  Large
+ * self-hosted compilations (the 13-file -O1 stage-3 fixed point, the ISO C23
+ * audit) peak above 64 MiB of arena + token storage. */
+#define RT_HEAP_LIMIT 0x05400000u
 #define RT_HDR_SIZE   8u
 #define RT_MIN_BLOCK  (RT_HDR_SIZE + 8u)
 /* M12c: batch small growth requests into 64 KiB SYS_BRK calls. */

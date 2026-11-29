@@ -6358,8 +6358,10 @@ static void warn_nodiscard_call(Parser *p, Node *e, Token *t)
                 "'nodiscard'");
 }
 
-/* M17b: decode the concatenated string-literal template of an extended
- * `__asm__` statement without registering a .rodata StrLit. */
+/* M17b/M19a: decode the concatenated string-literal template of an inline
+ * `__asm__` statement without registering a .rodata StrLit.  The raw bytes
+ * (including `%%`, `%0`, `%[name]`, ...) are preserved: asm_x86.c expands
+ * them according to the extended/basic and AT&T/Intel dialect rules. */
 static char *parse_asm_template(Parser *p)
 {
     Buf units;
@@ -6378,85 +6380,293 @@ static char *parse_asm_template(Parser *p)
     lit_units_encode(&units, STR_NONE, &elem, &out);
     buf_free(&units);
     {
-        /* GCC extended asm spells a literal '%' as "%%". */
-        Buf cooked;
-        int i;
-        buf_init(&cooked);
-        for (i = 0; i + 1 < out.len; i++) {     /* out.len includes NUL */
-            if (out.data[i] == '%' && out.data[i + 1] == '%') {
-                buf_putc(&cooked, '%');
-                i++;
-            } else {
-                buf_putc(&cooked, out.data[i]);
-            }
-        }
-        {
-            char *s = cc_strndup(p->cc, cooked.data ? cooked.data : "",
-                                 cooked.len);
-            buf_free(&cooked);
-            buf_free(&out);
-            return s;
-        }
+        char *s = cc_strndup(p->cc, out.data ? out.data : "", out.len);
+        buf_free(&out);
+        return s;
     }
 }
 
-/* M17b: `"constraint"(expression), ...` inside one asm operand section. */
+/* M19a: classify one GCC constraint string into the operand's memory /
+ * immediate / read-write shape. */
+static void asm_classify_constraint(AsmOperand *op)
+{
+    const char *c;
+    int has_reg = 0;
+    int has_mem = 0;
+    int has_imm = 0;
+
+    for (c = op->cons; *c; c++) {
+        switch (*c) {
+        case 'a': case 'b': case 'c': case 'd':
+        case 'S': case 'D': case 'r': case 'q':
+        case 'g': case 'A': case 'R': case 'Q':
+        case 'x': case 'f': case 't': case 'u': case 'y':
+            has_reg = 1;
+            break;
+        case 'm': case 'o': case 'V':
+            has_mem = 1;
+            break;
+        case 'i': case 'n': case 'I': case 'J': case 'K':
+        case 'M': case 'N': case 'e': case 'Z': case 's':
+            has_imm = 1;
+            break;
+        default:
+            break;
+        }
+    }
+    op->is_imm = has_imm && !has_reg && !has_mem;
+    op->is_mem = has_mem && !has_reg;
+}
+
+/* M19a: remember a compile-time immediate value or an address-of-global
+ * symbol for `%cN` / `%iN` template expansion. */
+static void asm_note_imm(Parser *p, AsmOperand *op)
+{
+    int64_t v = 0;
+    int uns = 0;
+    Node *e = op->expr;
+
+    op->imm_val = 0;
+    op->imm_sym = NULL;
+    op->imm_has_val = 0;
+    if (!e)
+        return;
+    if (e->kind == ND_UN && e->op == OP_ADDR && e->lhs &&
+        e->lhs->kind == ND_VAR && e->lhs->sym && !e->lhs->sym->is_local) {
+        op->imm_sym = e->lhs->sym;
+        return;
+    }
+    if (cc_eval_const(p->cc, e, &v, &uns)) {
+        op->imm_val = v;
+        op->imm_has_val = 1;
+        return;
+    }
+    if (e->kind == ND_UN && e->op == OP_ADDR)
+        e = e->lhs;
+    if (e && e->kind == ND_VAR && e->sym && !e->sym->is_local &&
+        (e->sym->kind == SYM_FUNC ||
+         (e->type && e->type->kind == TY_ARRAY)))
+        op->imm_sym = e->sym;
+}
+
+/* M19a: `[name]` before the constraint string. */
+static void parse_asm_operand_name(Parser *p, AsmOperand *op)
+{
+    int i = 0;
+
+    if (!at(p, TK_LBRACKET))
+        return;
+    advance(p);
+    if (at(p, TK_IDENT)) {
+        Token *nt = advance(p);
+        while (nt->text && nt->text[i] && i < (int)sizeof(op->name) - 1) {
+            op->name[i] = nt->text[i];
+            i++;
+        }
+    } else {
+        perrf(p, cur(p), "expected an operand name after '['");
+    }
+    op->name[i] = 0;
+    expect(p, TK_RBRACKET, "']'");
+}
+
+/* M19a: resolve `[name]` matching constraints against operands parsed so far. */
+static int asm_find_named_op(Node *n, const char *name)
+{
+    int i;
+
+    for (i = 0; i < n->asm_nops; i++) {
+        if (n->asm_ops[i].name[0] && strcmp(n->asm_ops[i].name, name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* M19a: `"constraint"(expression), ...` inside one asm operand section. */
 static void parse_asm_operand_list(Parser *p, Node *n, int is_out)
 {
-    while (at(p, TK_STR)) {
-        Token *ct = advance(p);
+    while (at(p, TK_STR) || at(p, TK_LBRACKET)) {
+        Token *ct;
         AsmOperand *op;
+        const char *c;
         int i;
 
-        if (n->asm_nops >= 16) {
-            perrf(p, ct, "too many inline assembly operands (max 16)");
+        if (n->asm_nops >= 30) {
+            perrf(p, cur(p), "too many inline assembly operands (max 30)");
             break;
         }
         op = &n->asm_ops[n->asm_nops];
-        for (i = 0; i < 7 && ct->text && ct->text[i]; i++)
+        memset(op, 0, sizeof(*op));
+        op->is_out = is_out;
+        op->match_op = -1;
+        op->reg = -1;
+        op->reg_hi = -1;
+        op->slot_hi = -1;
+        parse_asm_operand_name(p, op);
+        if (!at(p, TK_STR)) {
+            perrf(p, cur(p), "expected an inline assembly constraint string");
+            break;
+        }
+        ct = advance(p);
+        for (i = 0; i < (int)sizeof(op->cons) - 1 && ct->text && ct->text[i];
+             i++)
             op->cons[i] = ct->text[i];
         op->cons[i] = 0;
-        op->is_out = is_out;
-        op->is_mem = 0;
-        op->reg = -1;
+
+        c = op->cons;
+        while (*c == '=' || *c == '+' || *c == '&') {
+            if (*c == '=')
+                op->is_out = 1;
+            if (*c == '+') {
+                op->is_out = 1;
+                op->is_rw = 1;
+            }
+            if (*c == '&')
+                op->is_earlyclobber = 1;
+            c++;
+        }
+        if (*c >= '0' && *c <= '9')
+            op->match_op = *c - '0';
+        else if (*c == '[') {
+            char mn[32];
+            int k = 0;
+            c++;
+            while (*c && *c != ']' && k < (int)sizeof(mn) - 1)
+                mn[k++] = *c++;
+            mn[k] = 0;
+            op->match_op = asm_find_named_op(n, mn);
+            if (op->match_op < 0)
+                perrf(p, ct, "unknown inline assembly operand name '%s'", mn);
+        }
+        asm_classify_constraint(op);
+
         if (!expect(p, TK_LPAREN, "'('"))
             break;
         op->expr = parse_assignment(p);
         expect(p, TK_RPAREN, "')'");
         if (op->expr &&
-            (is_out || (strchr(op->cons, 'm') != NULL &&
-                        strchr(op->cons, 'r') == NULL)) &&
-            !is_lvalue(op->expr))
+            (op->is_out || op->is_mem) && !is_lvalue(op->expr))
             perrf(p, ct, "inline assembly operand is not an lvalue");
         op->width = (op->expr && op->expr->type) ? op->expr->type->size : 4;
-        if (op->width < 1 || op->width > 4)
-            op->width = 4;
+        if (op->width != 8)
+            op->width = (op->width >= 1 && op->width <= 4) ? op->width : 4;
         op->slot = alloc_temp(p, 4, 4);
+        if (op->width == 8)
+            op->slot_hi = alloc_temp(p, 4, 4);
+        asm_note_imm(p, op);
         n->asm_nops++;
-        if (is_out)
+        if (op->is_out)
             n->asm_nouts++;
         if (!accept(p, TK_COMMA))
             break;
     }
 }
 
-/* M17b: GNU extended inline assembly statement.  Basic `__asm__("...")`
+/* M19a: map one clobber spelling to an asm_clobber_mask bit. */
+static int asm_clobber_bit(const char *s)
+{
+    char b[24];
+    int i = 0;
+
+    if (!s)
+        return -1;
+    if (*s == '%')
+        s++;
+    while (*s && *s != '(' && i < (int)sizeof(b) - 1) {
+        char ch = *s++;
+        if (ch >= 'A' && ch <= 'Z')
+            ch = (char)(ch - 'A' + 'a');
+        b[i++] = ch;
+    }
+    /* Keep a trailing "(...)" off `st(0)`..`st(7)`. */
+    b[i] = 0;
+    if (strcmp(b, "eax") == 0 || strcmp(b, "ax") == 0 ||
+        strcmp(b, "al") == 0 || strcmp(b, "ah") == 0)
+        return 0;
+    if (strcmp(b, "ecx") == 0 || strcmp(b, "cx") == 0 ||
+        strcmp(b, "cl") == 0 || strcmp(b, "ch") == 0)
+        return 1;
+    if (strcmp(b, "edx") == 0 || strcmp(b, "dx") == 0 ||
+        strcmp(b, "dl") == 0 || strcmp(b, "dh") == 0)
+        return 2;
+    if (strcmp(b, "ebx") == 0 || strcmp(b, "bx") == 0 ||
+        strcmp(b, "bl") == 0 || strcmp(b, "bh") == 0)
+        return 3;
+    if (strcmp(b, "esp") == 0 || strcmp(b, "sp") == 0)
+        return 4;
+    if (strcmp(b, "ebp") == 0 || strcmp(b, "bp") == 0)
+        return 5;
+    if (strcmp(b, "esi") == 0 || strcmp(b, "si") == 0)
+        return 6;
+    if (strcmp(b, "edi") == 0 || strcmp(b, "di") == 0)
+        return 7;
+    if (strcmp(b, "cc") == 0 || strcmp(b, "flags") == 0 ||
+        strcmp(b, "eflags") == 0)
+        return 8;
+    if (strcmp(b, "memory") == 0)
+        return 9;
+    if (strcmp(b, "st") == 0)
+        return 10;
+    return -1;
+}
+
+static void asm_add_clobbers(Node *n, const char *s)
+{
+    while (s && *s) {
+        char one[32];
+        int k = 0;
+        int bit;
+
+        while (*s == ',' || *s == ' ' || *s == '\t' || *s == '\n')
+            s++;
+        if (!*s)
+            break;
+        while (*s && *s != ',' && *s != ' ' && *s != '\t' && *s != '\n' &&
+               k < (int)sizeof(one) - 1)
+            one[k++] = *s++;
+        one[k] = 0;
+        bit = asm_clobber_bit(one);
+        if (bit >= 0)
+            n->asm_clobber_mask |= 1u << bit;
+    }
+}
+
+/* M17b/M19a: GNU extended inline assembly statement.  Basic `__asm__("...")`
  * declaration annotations keep using skip_attributes() and are untouched. */
 static Node *parse_asm_statement(Parser *p)
 {
     Token *t = cur(p);
     Node *n;
+    int is_volatile = 0;
+    int is_goto = 0;
 
     advance(p);                 /* __asm__ / __asm / asm */
-    if (at_kw(p, "__volatile__") || at_kw(p, "volatile"))
-        advance(p);
+    for (;;) {
+        if (at_kw(p, "__volatile__") || at_kw(p, "volatile")) {
+            advance(p);
+            is_volatile = 1;
+        } else if (at_kw(p, "__inline__") || at_kw(p, "inline")) {
+            advance(p);
+        } else if (at_kw(p, "goto")) {
+            advance(p);
+            is_goto = 1;
+        } else {
+            break;
+        }
+    }
     if (!expect(p, TK_LPAREN, "'('"))
         return new_node(p, ND_NULL, t);
     n = new_node(p, ND_ASM, t);
     n->asm_ops = (AsmOperand *)cc_alloc(p->cc,
-                                        (int)sizeof(AsmOperand) * 16);
+                                        (int)sizeof(AsmOperand) * 30);
+    n->asm_goto_labels = (char **)cc_alloc(p->cc,
+                                           (int)sizeof(char *) * 30);
+    n->asm_dialect = -1;
+    n->asm_is_volatile = is_volatile ? 1u : 0u;
+    n->asm_is_goto = is_goto ? 1u : 0u;
     n->asm_text = parse_asm_template(p);
     if (accept(p, TK_COLON)) {
+        n->asm_extended = 1;
         if (!at(p, TK_COLON) && !at(p, TK_RPAREN) && !at(p, TK_SEMI))
             parse_asm_operand_list(p, n, 1);
         if (accept(p, TK_COLON)) {
@@ -6464,9 +6674,24 @@ static Node *parse_asm_statement(Parser *p)
                 parse_asm_operand_list(p, n, 0);
             if (accept(p, TK_COLON)) {
                 while (at(p, TK_STR)) {         /* clobber list */
-                    advance(p);
+                    Token *ct = advance(p);
+                    asm_add_clobbers(n, ct->text);
                     if (!accept(p, TK_COMMA))
                         break;
+                }
+                if (n->asm_is_goto && accept(p, TK_COLON)) {
+                    while (at(p, TK_IDENT)) {
+                        Token *lt = advance(p);
+                        if (n->asm_ngoto < 30) {
+                            Node *g;
+                            n->asm_goto_labels[n->asm_ngoto++] = lt->text;
+                            g = new_node(p, ND_GOTO, lt);
+                            g->name = lt->text;
+                            add_goto(p, g);
+                        }
+                        if (!accept(p, TK_COMMA))
+                            break;
+                    }
                 }
             }
         }
@@ -6476,16 +6701,20 @@ static Node *parse_asm_statement(Parser *p)
     return n;
 }
 
+
 static Node *parse_statement(Parser *p)
 {
     Token *t = cur(p);
 
     if (at_kw(p, "__asm__") || at_kw(p, "__asm") || at_kw(p, "asm")) {
         Token *nx = peek(p, 1);
-        if ((nx->kind == TK_LPAREN && peek(p, 2)->kind == TK_STR) ||
+        if (nx->kind == TK_LPAREN ||
             (nx->kind == TK_IDENT &&
              (strcmp(nx->text, "volatile") == 0 ||
-              strcmp(nx->text, "__volatile__") == 0)))
+              strcmp(nx->text, "__volatile__") == 0 ||
+              strcmp(nx->text, "inline") == 0 ||
+              strcmp(nx->text, "__inline__") == 0 ||
+              strcmp(nx->text, "goto") == 0)))
             return parse_asm_statement(p);
     }
 
@@ -7789,6 +8018,28 @@ static void parse_external(Parser *p)
 /* Translation unit driver                                             */
 /* ------------------------------------------------------------------ */
 
+/* M19a: file-scope GNU `asm("...");` block.  Operand sections are a statement
+ * feature and are rejected here (GCC also only allows the basic form at file
+ * scope). */
+static void parse_top_asm(Parser *p)
+{
+    Token *t = cur(p);
+    char *text;
+
+    advance(p);                 /* asm / __asm / __asm__ */
+    while (at_kw(p, "__volatile__") || at_kw(p, "volatile") ||
+           at_kw(p, "__inline__") || at_kw(p, "inline")) {
+        advance(p);
+    }
+    if (!expect(p, TK_LPAREN, "'('"))
+        return;
+    text = parse_asm_template(p);
+    expect(p, TK_RPAREN, "')'");
+    expect(p, TK_SEMI, "';'");
+    if (text)
+        (void)cc_add_top_asm(p->cc, text, t->file, t->line, -1);
+}
+
 int cc_parse_tokens(CcState *cc, TokenVec *toks)
 {
     Parser p;
@@ -7803,6 +8054,19 @@ int cc_parse_tokens(CcState *cc, TokenVec *toks)
         int before = p.pos;
         if (accept(&p, TK_SEMI))
             continue;
+        if (at(&p, TK_IDENT) &&
+            (strcmp(cur(&p)->text, "asm") == 0 ||
+             strcmp(cur(&p)->text, "__asm") == 0 ||
+             strcmp(cur(&p)->text, "__asm__") == 0) &&
+            (peek(&p, 1)->kind == TK_LPAREN ||
+             (peek(&p, 1)->kind == TK_IDENT &&
+              (strcmp(peek(&p, 1)->text, "volatile") == 0 ||
+               strcmp(peek(&p, 1)->text, "__volatile__") == 0 ||
+               strcmp(peek(&p, 1)->text, "inline") == 0 ||
+               strcmp(peek(&p, 1)->text, "__inline__") == 0)))) {
+            parse_top_asm(&p);
+            continue;
+        }
         if (at_kw(&p, "_Static_assert") || at_kw(&p, "static_assert")) {
             parse_static_assert(&p);
             continue;

@@ -3752,6 +3752,144 @@ static void test_m17b_inline_asm(void)
     cc_free(cc);
 }
 
+static void test_m19_asm(void)
+{
+    CcState *cc;
+    CgOutput out;
+    static const unsigned char p_add[] = { 0x01 };
+    static const unsigned char p_push_ebx[] = { 0x53 };
+    static const unsigned char p_pop_ebx[] = { 0x5B };
+    static const unsigned char p_push_esi[] = { 0x56 };
+    static const unsigned char p_push_edi[] = { 0x57 };
+    static const unsigned char p_pop_edi[] = { 0x5F };
+    static const unsigned char p_pop_esi[] = { 0x5E };
+    static const unsigned char p_top_mov[] = { 0xB8, 7, 0, 0, 0 };
+    static const unsigned char p_top_ret[] = { 0xC3 };
+    static const unsigned char p_int80[] = { 0xCD, 0x80 };
+    static const unsigned char p_fsqrt[] = { 0xD9, 0xFA };
+    static const unsigned char p_fstp[] = { 0xDD, 0x9D };
+    static const unsigned char p_sib[] = { 0x04, 0x8B };
+    static const unsigned char p_mov_imm[] = { 0xB8, 7, 0, 0, 0 };
+    int ok;
+
+    printf("[test] M19 extended assembler features\n");
+    cc = make_cc();
+    ok = parse_ok(cc, "m19_asm.c",
+                  "static int g;\n"
+                  "void f(int a, int b) {\n"
+                  "  int r = 0;\n"
+                  "  asm volatile(\"addl %[a], %[b]\" : [b]\"+r\"(b) : "
+                  "[a]\"r\"(a));\n"
+                  "  asm inline(\"movb %b1, %b0\" : \"=r\"(r) : \"r\"(a));\n"
+                  "  asm(\"movw %w1, %w0\" : \"=r\"(r) : \"r\"(b));\n"
+                  "  asm(\"movl %k1, %k0\" : \"=r\"(r) : \"r\"(a));\n"
+                  "  asm(\"movl $%c1, %0\" : \"=r\"(r) : \"i\"(7));\n"
+                  "  asm(\"jmp .L%=\\n\\t.L%=:\" : : : \"memory\");\n"
+                  "  asm(\"1:\\n\\tjnz 1b\");\n"
+                  "  asm goto(\"jmp %l[lab]\" : : : : lab);\n"
+                  "lab:\n"
+                  "  g = r + b;\n"
+                  "}\n"
+                  "void sib(int *p, int i) {\n"
+                  "  int r;\n"
+                  "  asm(\"movl (%1,%2,4), %0\" : \"=r\"(r) : \"b\"(p), "
+                  "\"c\"(i));\n"
+                  "  g = r;\n"
+                  "}\n");
+    check(ok, "M19 named operands/modifiers/asm goto parse");
+    cg_output_init(&out, cc);
+    check(cg_generate(cc, &out) == 0 && cc_error_count(cc) == 0,
+          "M19 extended asm code-generates");
+    check(buf_has(&out.text, p_add, 1), "M19 named add operand");
+    check(buf_has(&out.text, p_sib, 2), "M19 SIB byte in generated code");
+    cg_output_free(&out);
+    cc_free(cc);
+
+    cc = make_cc();
+    ok = parse_ok(cc, "m19_clobber.c",
+                  "void f(void) {\n"
+                  "  __asm__ __volatile__(\"nop\" : : : "
+                  "\"ebx\", \"esi\", \"edi\", \"cc\", \"memory\");\n"
+                  "}\n");
+    cg_output_init(&out, cc);
+    check(ok && cg_generate(cc, &out) == 0, "M19 clobber list code-generates");
+    check(buf_has(&out.text, p_push_ebx, 1) &&
+              buf_has(&out.text, p_push_esi, 1) &&
+              buf_has(&out.text, p_push_edi, 1),
+          "M19 clobber mask pushes ebx/esi/edi");
+    check(buf_has(&out.text, p_pop_ebx, 1) &&
+              buf_has(&out.text, p_pop_esi, 1) &&
+              buf_has(&out.text, p_pop_edi, 1),
+          "M19 clobber mask pops edi/esi/ebx");
+    cg_output_free(&out);
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_fails(cc, "m19_goto_bad.c",
+                      "void f(int x) { asm goto(\"jmp %l[missing]\" : : "
+                      "\"r\"(x) : : missing); }\n") &&
+              strstr(g_diag, "not defined") != NULL,
+          "M19 asm goto undeclared label is diagnosed");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(cc_add_top_asm(cc,
+                         ".text\n.globl top_fn\ntop_fn:\n"
+                         "  movl $7, %eax\n  ret\n", "top.s", 1, 0) == 0,
+          "M19 top-level asm(...) is accepted");
+    check(parse_ok(cc, "m19_top.c",
+                   "int top_fn(void);\nint f(void) { return top_fn(); }\n"),
+          "M19 C caller of top-level asm parses");
+    cg_output_init(&out, cc);
+    check(cg_generate(cc, &out) == 0, "M19 top-level asm code-generates");
+    check(buf_has(&out.text, p_top_mov, 5) &&
+              buf_has(&out.text, p_top_ret, 1),
+          "M19 top-level asm bytes are emitted");
+    cg_output_free(&out);
+    cc_free(cc);
+
+    cc = make_cc();
+    cc->asm_intel = 1;
+    check(parse_ok(cc, "m19_intel.c",
+                   "void f(void) { int r; asm(\"mov %0, 7\" : \"=r\"(r)); "
+                   "(void)r; }\n"),
+          "M19 -masm=intel inline asm parses");
+    cg_output_init(&out, cc);
+    out.asm_intel = 1;
+    check(cg_generate(cc, &out) == 0, "M19 -masm=intel code-generates");
+    check(buf_has(&out.text, p_mov_imm, 5),
+          "M19 Intel `mov %0, 7` emits B8 07 00 00 00");
+    cg_output_free(&out);
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_ok(cc, "m19_switch.c",
+                   "void f(void) { int r; asm(\".intel_syntax noprefix\\n\\t"
+                   "mov %0, 7\\n\\t.att_syntax prefix\" : \"=r\"(r)); "
+                   "(void)r; }\n"),
+          "M19 .intel_syntax/.att_syntax switch parses");
+    cg_output_init(&out, cc);
+    check(cg_generate(cc, &out) == 0, "M19 syntax-switch code-generates");
+    check(buf_has(&out.text, p_mov_imm, 5),
+          "M19 syntax switch still emits Intel mov");
+    cg_output_free(&out);
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_ok(cc, "m19_sys.c",
+                   "void f(void) { asm volatile(\"int $0x80\" : : : "
+                   "\"memory\"); double d = 2.0; asm(\"fsqrt\" : \"=t\"(d) : "
+                   "\"t\"(d)); }\n"),
+          "M19 int $0x80 and x87 t operand parse");
+    cg_output_init(&out, cc);
+    check(cg_generate(cc, &out) == 0, "M19 int80/x87 code-generates");
+    check(buf_has(&out.text, p_int80, 2), "M19 int $0x80 emits CD 80");
+    check(buf_has(&out.text, p_fsqrt, 2), "M19 x87 fsqrt emits D9 FA");
+    check(buf_has(&out.text, p_fstp, 2), "M19 x87 t output stores st(0)");
+    cg_output_free(&out);
+    cc_free(cc);
+}
+
 static void test_m18_opt(void)
 {
     CcState *cc = make_cc();
@@ -7710,6 +7848,7 @@ int main(int argc, char **argv)
     test_c11_alignof_alignas();
     test_m17a_gnu_attributes();
     test_m17b_inline_asm();
+    test_m19_asm();
     test_m18_opt();
     test_c11_generic();
     test_c11_utf_literals();

@@ -25,7 +25,9 @@ enum {
     CG_TGT_ABS = 0,
     CG_TGT_SYM = 1,
     CG_TGT_RODATA = 2,
-    CG_TGT_TEXT = 3       /* section-relative .text target offset (M17a) */
+    CG_TGT_TEXT = 3,      /* section-relative .text target offset (M17a) */
+    CG_TGT_DATA = 4,      /* section-relative .data target offset (M19a) */
+    CG_TGT_BSS = 5        /* section-relative .bss target offset (M19a) */
 };
 
 typedef struct CgFixup {
@@ -59,6 +61,7 @@ typedef struct CgOutput {
     unsigned int image_size;
     unsigned obj_mode : 1;  /* M17a: emit an ELF32 ET_REL object, not UMP1 */
     int opt_level;          /* M18: 0 = exact unoptimized output, 1 = -O1 */
+    int asm_intel;          /* M19a: -masm=intel (1) / AT&T (0) */
     CgFixup *fixups;
     CgSymLoc *syms;
     /* M13c: O(1) Sym -> CgSymLoc index (open addressing, power-of-two size).
