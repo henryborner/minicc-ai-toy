@@ -496,7 +496,7 @@ static Type *tag_canonical(Type *t)
  * `enum_under` when specified or widened past int, otherwise `int` or
  * `unsigned int` matching the i386 GCC/Clang ABI).  Two distinct enum tags
  * are never compatible with each other. */
-static int enum_compat_int(Type *en, Type *other, int strict_char)
+static int enum_compat_int(Type *en, Type *other)
 {
     Type *u;
 
@@ -508,7 +508,13 @@ static int enum_compat_int(Type *en, Type *other, int strict_char)
     if (u) {
         if (other->kind != u->kind || other->is_unsigned != u->is_unsigned)
             return 0;
-        if (strict_char && u->kind == TY_CHAR &&
+        /* ISO C23 6.2.5: plain `char`, `signed char` and `unsigned char`
+         * are three distinct types.  A fixed underlying `char` is therefore
+         * compatible only with plain char, not with either explicit
+         * signedness spelling (signedness alone already differs for
+         * `unsigned char`).  Declaration merging and _Generic both need this
+         * exact rule, so it is unconditional. */
+        if (u->kind == TY_CHAR &&
             other->is_plain_char != u->is_plain_char)
             return 0;
         if (u->kind == TY_BITINT && other->bitint_width != u->bitint_width)
@@ -531,9 +537,9 @@ static int type_compat(Type *a, Type *b)
     if (a->is_atomic != b->is_atomic)
         return 0;
     if (a->kind == TY_ENUM && b->kind != TY_ENUM)
-        return enum_compat_int(a, b, 0);
+        return enum_compat_int(a, b);
     if (b->kind == TY_ENUM && a->kind != TY_ENUM)
-        return enum_compat_int(b, a, 0);
+        return enum_compat_int(b, a);
     if (a->kind != b->kind)
         return 0;
     if (a->is_unsigned != b->is_unsigned)
@@ -4971,9 +4977,9 @@ static int generic_type_compat(Type *a, Type *b)
     if (a->is_const != b->is_const || a->is_atomic != b->is_atomic)
         return 0;
     if (a->kind == TY_ENUM && b->kind != TY_ENUM)
-        return enum_compat_int(a, b, 1);
+        return enum_compat_int(a, b);
     if (b->kind == TY_ENUM && a->kind != TY_ENUM)
-        return enum_compat_int(b, a, 1);
+        return enum_compat_int(b, a);
     if (a->kind != b->kind || a->is_unsigned != b->is_unsigned)
         return 0;
     switch (a->kind) {

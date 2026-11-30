@@ -4212,6 +4212,79 @@ static void test_c11_generic(void)
     check(strstr(g_diag, "duplicate compatible type") != NULL,
           "_Generic enum/underlying duplicate diagnostic");
     cc_free(cc);
+
+    /* ISO C23 6.7.2.2 / 6.2.5: a fixed underlying plain `char` is compatible
+     * with `char` only, while `signed char` and `unsigned char` name distinct
+     * types.  Function redeclarations must apply the same rule as _Generic. */
+    cc = make_cc();
+    check(parse_ok(cc, "enum_char_compat_ok.c",
+                   "enum CE : char { CE_A };\n"
+                   "enum CU : unsigned char { CU_A };\n"
+                   "enum CS : signed char { CS_A };\n"
+                   "void ce_plain(enum CE);\n"
+                   "void ce_plain(char);\n"
+                   "void cu_uchar(enum CU);\n"
+                   "void cu_uchar(unsigned char);\n"
+                   "void cs_schar(enum CS);\n"
+                   "void cs_schar(signed char);\n"
+                   "void cep_charp(enum CE *);\n"
+                   "void cep_charp(char *);\n"
+                   "static_assert(sizeof(enum CE) == 1);\n"
+                   "static_assert(_Generic((enum CE)0, char: 1, "
+                   "signed char: 2, default: 0) == 1);\n"),
+          "C23 enum:char merges with plain char and _Generic selects char");
+    check(cc_error_count(cc) == 0, "C23 enum:char positive source is clean");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_fails(cc, "enum_char_bad_schar.c",
+                      "enum CE : char { CE_A };\n"
+                      "void f(enum CE);\n"
+                      "void f(signed char);\n"),
+          "enum:char redeclaration as signed char is rejected");
+    check(strstr(g_diag, "conflicting types for 'f'") != NULL,
+          "enum:char/signed char conflict diagnostic");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_fails(cc, "enum_char_bad_schar_rev.c",
+                      "enum CE : char { CE_A };\n"
+                      "void f(signed char);\n"
+                      "void f(enum CE);\n"),
+          "reversed enum:char/signed char redeclaration is rejected");
+    check(strstr(g_diag, "conflicting types for 'f'") != NULL,
+          "reversed enum:char/signed char conflict diagnostic");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_fails(cc, "enum_char_bad_uchar.c",
+                      "enum CE : char { CE_A };\n"
+                      "void f(enum CE);\n"
+                      "void f(unsigned char);\n"),
+          "enum:char redeclaration as unsigned char is rejected");
+    check(strstr(g_diag, "conflicting types for 'f'") != NULL,
+          "enum:char/unsigned char conflict diagnostic");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_fails(cc, "enum_char_bad_scharp.c",
+                      "enum CE : char { CE_A };\n"
+                      "void f(enum CE *);\n"
+                      "void f(signed char *);\n"),
+          "enum:char pointer redeclaration as signed char * is rejected");
+    check(strstr(g_diag, "conflicting types for 'f'") != NULL,
+          "enum:char */signed char * conflict diagnostic");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(parse_fails(cc, "enum_schar_bad_plain.c",
+                      "enum CS : signed char { CS_A };\n"
+                      "void f(enum CS);\n"
+                      "void f(char);\n"),
+          "enum:signed char redeclaration as plain char is rejected");
+    check(strstr(g_diag, "conflicting types for 'f'") != NULL,
+          "enum:signed char/char conflict diagnostic");
+    cc_free(cc);
 }
 
 static void test_full_program(void)
