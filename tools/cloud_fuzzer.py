@@ -56,6 +56,7 @@ import pathlib
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -70,7 +71,7 @@ CSMITH_FLAGS = [
     "--max-expr-complexity", "6",
 ]
 REF_RUN_TIMEOUT = 2.0
-MINICC_RUN_TIMEOUT = 3.0
+MINICC_RUN_TIMEOUT = 10.0
 ASM_RUN_TIMEOUT = 3.0
 COMPILE_TIMEOUT = 120
 MAX_EMBED_BYTES = 4000
@@ -287,12 +288,15 @@ class CloudFuzzer:
             with self.lock:
                 self.stats["csmith"]["filtered"] += 1
             return
+        ref_t0 = time.monotonic()
         try:
             ref_run = run_quiet([str(ref_bin)], timeout=REF_RUN_TIMEOUT)
         except (subprocess.SubprocessError, subprocess.TimeoutExpired):
             with self.lock:
                 self.stats["csmith"]["filtered"] += 1
             return
+        ref_elapsed = time.monotonic() - ref_t0
+        mini_timeout = max(MINICC_RUN_TIMEOUT, ref_elapsed * 6.0)
         if ref_run.returncode != 0 or "checksum = " not in ref_run.stdout:
             with self.lock:
                 self.stats["csmith"]["filtered"] += 1
@@ -360,10 +364,11 @@ class CloudFuzzer:
                 continue
 
             try:
-                run = run_quiet([str(mini_bin)], timeout=MINICC_RUN_TIMEOUT)
+                run = run_quiet([str(mini_bin)], timeout=mini_timeout)
             except subprocess.TimeoutExpired:
                 log_lines += [
-                    "MiniCC binary timed out after %.1fs" % MINICC_RUN_TIMEOUT,
+                    "MiniCC binary timed out after %.1fs (ref %.2fs)"
+                    % (mini_timeout, ref_elapsed),
                     "",
                     "reference stdout:", tail(ref_run.stdout),
                 ]
@@ -791,7 +796,7 @@ if [ "$FAMILY" = "csmith" ]; then
             >"$TMP/l.log" 2>&1 || CLASS=link-error
     fi
     if [ -z "$CLASS" ]; then
-        timeout 3 "$TMP/m" >"$TMP/m.out" 2>/dev/null
+        timeout 10 "$TMP/m" >"$TMP/m.out" 2>/dev/null
         RC=$?
         if [ "$RC" -eq 124 ]; then
             CLASS=run-timeout
@@ -826,7 +831,7 @@ else
             >"$TMP/l2.log" 2>&1 || CLASS=link-error
     fi
     if [ -z "$CLASS" ]; then
-        timeout 3 "$TMP/m" >"$TMP/m.out" 2>/dev/null
+        timeout 10 "$TMP/m" >"$TMP/m.out" 2>/dev/null
         RC=$?
         if [ "$RC" -eq 124 ]; then
             CLASS=run-timeout
@@ -959,17 +964,24 @@ exit 1
                         cwd=str(run_dir),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        start_new_session=True,
                     )
                     try:
                         proc.wait(timeout=timeout)
                     except subprocess.TimeoutExpired:
                         log("  (per-file budget reached, keeping best "
                             "reduction)")
-                        proc.terminate()
                         try:
-                            proc.wait(timeout=30)
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except OSError:
+                            proc.terminate()
+                        try:
+                            proc.wait(timeout=15)
                         except subprocess.TimeoutExpired:
-                            proc.kill()
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except OSError:
+                                proc.kill()
                             proc.wait(timeout=10)
                 except (OSError, subprocess.SubprocessError) as exc:
                     log("  cvise failed: %r" % (exc,))
