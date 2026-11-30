@@ -97,33 +97,36 @@ Every failure is archived to Google Drive with the exact reproducer command line
 
 ### Cloud Fuzzing (GitHub Actions)
 
-[`tools/cloud_fuzzer.py`](tools/cloud_fuzzer.py) packages the same two hunts (Csmith differential and
-dual-syntax inline-asm differential) plus the optional `cvise` minimizer into one standalone Python 3
-driver, and [`.github/workflows/fuzzer.yml`](.github/workflows/fuzzer.yml) runs it on GitHub-hosted
-runners, so nothing has to be installed locally:
+[`tools/cloud_fuzzer.py`](tools/cloud_fuzzer.py) and [`tools/csmith_modern.py`](tools/csmith_modern.py) package four differential hunts plus the optional `cvise` minimizer into a standalone Python 3 suite, and [`.github/workflows/fuzzer.yml`](.github/workflows/fuzzer.yml) runs it on GitHub-hosted runners:
+
+- **Stock Csmith (`csmith`, C99)** -- unmodified Csmith programs diffed against `gcc -m32` + UBSan.
+- **Csmith-C23 (`csmith-c23`, C11/C17/C23)** -- stock Csmith C99 programs upgraded in-place (`nullptr`, `auto`, `typeof` / `typeof_unqual`, `_Alignas`, `{}`, `0b` / digit separators, `[[maybe_unused]]`, labels before declarations / end-of-block, `_Generic`, plus a live-state C23 mixer) and diffed against `gcc-14 -m32 -std=c23` + UBSan.
+- **Modern-C (`c23`, standalone C11/C17/C23)** -- UB-free deep torture generator covering `_BitInt(3..256)`, `float`/`double _Complex`, x87/IEEE-754 FP edge cases, `<stdbit.h>`, `<stdckdint.h>`, typed `enum : T`, `constexpr`, C11 anonymous structs/unions, VLAs, `_Atomic`, and `va_list`, diffed against `gcc-14 -m32 -std=c23` + UBSan.
+- **Dual-syntax inline asm (`asm`)** -- AT&T and Intel inline-asm programs diffed against `clang -m32 -O2` and scanned with `objdump -d -M intel` for `(bad)` bytes.
 
 1. Open **Actions -> Cloud Fuzzer -> Run workflow** (works from a desktop browser, the GitHub mobile app,
    or the mobile web UI).
-2. Pick a budget (`2`, `15`, `30`, `60`, `120` or `240` minutes), a `mode` (`both` = 75% Csmith + 25%
-   inline-asm, `csmith`, or `asm`), whether to minimize (`cvise`), and how many reproducers to keep per
-   failure signature.
+2. Pick a budget (`2`, `15`, `30`, `60`, `120` or `240` minutes), a `mode` (`all` = 30% stock Csmith C99 +
+   35% Csmith-C23 + 20% Modern-C C23 + 15% inline-asm; `both` = 75% Csmith + 25% inline-asm; or any single
+   engine `csmith`, `csmith-c23`, `c23`, `asm`), whether to minimize (`cvise`), and how many reproducers to
+   keep per failure signature.
 3. Watch the run, then read the **Job Summary** of the `fuzz` job: it renders a mobile-friendly Markdown
    report with the run configuration, throughput counters, the top failure signatures, and inline `c`
    code blocks for up to 10 minimized reproducers that are still interesting and small enough to read on
    a phone. Every raw reproducer and log is also attached as the `minicc-fuzz-<run>-<attempt>` artifact
    (kept for 30 days).
 
-The same workflow also runs automatically every night at 02:00 UTC+8 for 45 minutes with minimization
-enabled, which makes the repository a small continuous fuzzer with zero infrastructure. Finding bugs is
-the success condition, so the job stays green whenever the fuzzer finishes normally; a red run means the
-toolchain or the compiler binary itself was broken.
+The same workflow also runs automatically every night at 02:00 UTC+8 for 45 minutes (`mode=all`) with
+minimization enabled, which makes the repository a small continuous fuzzer with zero infrastructure. Finding
+bugs is the success condition, so the job stays green whenever the fuzzer finishes normally; a red run means
+the toolchain or the compiler binary itself was broken.
 
 Run it locally with the same options:
 
 ```bash
 python3 build_minicc.py --host
 python3 tools/cloud_fuzzer.py --minicc build/minicc_host --bug-dir bugs \
-    --mode both --duration-min 15 --minimize --summary-md bugs/summary.md
+    --mode all --duration-min 15 --minimize --summary-md bugs/summary.md
 ```
 
 ### Zero-IR `-O1` / `-Os` impact
@@ -161,7 +164,7 @@ Executed against [`minios-ai-toy`](https://github.com/henryborner/minios-ai-toy)
 | `rt/include/` | 30 ISO C23 headers plus `fcntl.h`, `unistd.h`, `minios.h`, `sys/types.h` |
 | `examples/` | `HELLO.C` and `DRAW.C` — in-guest samples for the MiniOS shell |
 | `colab/` | `MiniCC_Colab_Fuzzer.ipynb` — continuous Csmith + inline-asm differential fuzzer for Google Colab |
-| `tools/` | `cloud_fuzzer.py` — standalone Csmith + dual-syntax inline-asm differential fuzzer with `cvise` minimization and a Markdown report |
+| `tools/` | `cloud_fuzzer.py` and `csmith_modern.py` — stock Csmith (C99), Csmith-C23 upgrader, standalone Modern-C (C11/C17/C23), and dual-syntax inline-asm differential fuzzer with `cvise` minimization and a Markdown report |
 | `.github/workflows/` | `ci.yml` (build, frontend conformance, native ELF32 smoke) and `fuzzer.yml` (cloud fuzzing on GitHub Actions) |
 | `build_minicc.py` | Single build driver: runtime blob, frontend tests, host compiler, self-hosted `CC.BIN` |
 | `test_frontend.c` | Frontend conformance suite (1,455 checks) |

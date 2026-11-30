@@ -158,6 +158,7 @@ static Node *parse_va_start_builtin(Parser *p, Token *tok);
 static Node *parse_complex_builtin(Parser *p, Token *tok);
 static int check_alignas_type(Parser *p, Token *t, Type *ty, int a);
 static int is_declspec_start(Parser *p, Token *t);
+static int is_type_name_start(Parser *p, Token *t);
 
 /* ------------------------------------------------------------------ */
 /* Token access                                                        */
@@ -485,6 +486,38 @@ static void attrs_apply_type(Type *ty, const Attrs *a)
 /* Type helpers                                                        */
 /* ------------------------------------------------------------------ */
 
+static Type *tag_canonical(Type *t)
+{
+    return (t && t->qual_owner) ? t->qual_owner : t;
+}
+
+/* ISO C11 6.7.2.2 / ISO C23 6.7.2.2: every completed enumerated type is
+ * compatible with its underlying integer type (the fixed underlying type
+ * `enum_under` when specified or widened past int, otherwise `int` or
+ * `unsigned int` matching the i386 GCC/Clang ABI).  Two distinct enum tags
+ * are never compatible with each other. */
+static int enum_compat_int(Type *en, Type *other, int strict_char)
+{
+    Type *u;
+
+    if (!en || !other || en->kind != TY_ENUM || other->kind == TY_ENUM)
+        return 0;
+    if (!en->is_complete)
+        return 0;
+    u = en->enum_under;
+    if (u) {
+        if (other->kind != u->kind || other->is_unsigned != u->is_unsigned)
+            return 0;
+        if (strict_char && u->kind == TY_CHAR &&
+            other->is_plain_char != u->is_plain_char)
+            return 0;
+        if (u->kind == TY_BITINT && other->bitint_width != u->bitint_width)
+            return 0;
+        return 1;
+    }
+    return other->kind == TY_INT && other->is_unsigned == en->is_unsigned;
+}
+
 static int type_compat(Type *a, Type *b)
 {
     int i;
@@ -493,13 +526,17 @@ static int type_compat(Type *a, Type *b)
         return a == b;
     if (a == b)
         return 1;
-    if (a->kind != b->kind)
-        return 0;
-    if (a->is_unsigned != b->is_unsigned)
-        return 0;
     /* C11 6.2.7: an atomic type is never compatible with the corresponding
      * non-atomic type (M8d). */
     if (a->is_atomic != b->is_atomic)
+        return 0;
+    if (a->kind == TY_ENUM && b->kind != TY_ENUM)
+        return enum_compat_int(a, b, 0);
+    if (b->kind == TY_ENUM && a->kind != TY_ENUM)
+        return enum_compat_int(b, a, 0);
+    if (a->kind != b->kind)
+        return 0;
+    if (a->is_unsigned != b->is_unsigned)
         return 0;
 
     switch (a->kind) {
@@ -536,7 +573,7 @@ static int type_compat(Type *a, Type *b)
         return a->members == b->members && a->n_members == b->n_members &&
                a->tag_name == b->tag_name;
     case TY_ENUM:
-        return a == b;
+        return tag_canonical(a) == tag_canonical(b);
     /* ISO C23 `_BitInt(N)`: bit-precise types are compatible only when both
      * the width and the signedness match.  They are distinct from every
      * standard integer type (M10c). */
@@ -2266,8 +2303,13 @@ static Type *parse_enum(Parser *p)
     if (ty)
         attrs_apply_type(ty, &attrs);
 
-    if (accept(p, TK_COLON)) {
-        Token *ct = cur(p);
+    /* Disambiguate C23 `enum Tag : underlying-type` from `_Generic(x, enum E: expr)`
+     * and unnamed enum bit-fields `enum E : 3;` by checking that the token after
+     * `:` actually starts a type name. */
+    if (at(p, TK_COLON) && is_type_name_start(p, peek(p, 1))) {
+        Token *ct;
+        advance(p);
+        ct = cur(p);
         under = parse_type_name(p);
         if (!enum_under_ok(under)) {
             perrf(p, ct, "enum underlying type must be a standard integer "
@@ -4926,9 +4968,13 @@ static int generic_type_compat(Type *a, Type *b)
         return a == b;
     if (a == b)
         return 1;
-    if (a->kind != b->kind || a->is_unsigned != b->is_unsigned)
-        return 0;
     if (a->is_const != b->is_const || a->is_atomic != b->is_atomic)
+        return 0;
+    if (a->kind == TY_ENUM && b->kind != TY_ENUM)
+        return enum_compat_int(a, b, 1);
+    if (b->kind == TY_ENUM && a->kind != TY_ENUM)
+        return enum_compat_int(b, a, 1);
+    if (a->kind != b->kind || a->is_unsigned != b->is_unsigned)
         return 0;
     switch (a->kind) {
     case TY_CHAR:
@@ -4955,7 +5001,7 @@ static int generic_type_compat(Type *a, Type *b)
     case TY_STRUCT:
     case TY_UNION:
     case TY_ENUM:
-        return 0;       /* only the same tag object is compatible */
+        return tag_canonical(a) == tag_canonical(b);
     case TY_BITINT:
         return a->bitint_width == b->bitint_width;
     default:

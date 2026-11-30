@@ -4169,6 +4169,49 @@ static void test_c11_generic(void)
     check(strstr(g_diag, "variably modified") != NULL,
           "_Generic VLA association diagnostic");
     cc_free(cc);
+
+    /* ISO C23 6.7.2.2: enum compatibility with its underlying integer type
+     * in _Generic (and pointer-to-enum compatibility). */
+    cc = make_cc();
+    check(parse_ok(cc, "gen_enum_c23.c",
+                   "#include <stdint.h>\n"
+                   "enum GE1 : uint16_t { GE1_A = 1, GE1_B = 500 };\n"
+                   "enum GE2 : uint16_t { GE2_A = 2 };\n"
+                   "enum GEI8 : int8_t { GEI8_A = -5 };\n"
+                   "enum GEP { GEP_A = 1 };\n"
+                   "enum GEPN { GEPN_A = -1 };\n"
+                   "enum GE1 ge1 = GE1_B;\n"
+                   "enum GEI8 gei8 = GEI8_A;\n"
+                   "enum GEP gep = GEP_A;\n"
+                   "enum GEPN gepn = GEPN_A;\n"
+                   "static_assert(_Generic(ge1, uint16_t: 61, int: 62, "
+                   "default: 69) == 61);\n"
+                   "static_assert(_Generic(ge1, enum GE2: 1, enum GE1: 2, "
+                   "default: 0) == 2);\n"
+                   "static_assert(_Generic(&ge1, uint16_t *: 1, "
+                   "default: 0) == 1);\n"
+                   "static_assert(_Generic(&ge1, enum GE2 *: 1, "
+                   "default: 0) == 0);\n"
+                   "static_assert(_Generic(gei8, char: 1, signed char: 2, "
+                   "default: 0) == 2);\n"
+                   "static_assert(_Generic(gep, unsigned int: 1, int: 2, "
+                   "default: 0) == 1);\n"
+                   "static_assert(_Generic(gepn, unsigned int: 1, int: 2, "
+                   "default: 0) == 2);\n"),
+          "C23 fixed-underlying and ordinary enum _Generic compatibility");
+    check(cc_error_count(cc) == 0, "C23 enum _Generic source is clean");
+    cc_free(cc);
+
+    cc = make_cc();
+    check(!parse_ok(cc, "gen_enum_dup.c",
+                    "#include <stdint.h>\n"
+                    "enum GE1 : uint16_t { GE1_A = 1 };\n"
+                    "int x = _Generic((uint16_t)0, enum GE1: 1, "
+                    "uint16_t: 2, default: 0);\n"),
+          "duplicate _Generic associations enum E:T and T are rejected");
+    check(strstr(g_diag, "duplicate compatible type") != NULL,
+          "_Generic enum/underlying duplicate diagnostic");
+    cc_free(cc);
 }
 
 static void test_full_program(void)

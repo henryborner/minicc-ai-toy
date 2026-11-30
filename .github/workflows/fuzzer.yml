@@ -11,8 +11,8 @@ on:
       mode:
         description: Which fuzzer to run
         type: choice
-        options: ['both', 'csmith', 'asm']
-        default: 'both'
+        options: ['all', 'both', 'csmith', 'csmith-c23', 'c23', 'asm']
+        default: 'all'
       minimize:
         description: Shrink saved reproducers with cvise
         type: boolean
@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 300
     env:
       DURATION_MIN: ${{ github.event_name == 'schedule' && '45' || inputs.duration_minutes }}
-      FUZZ_MODE: ${{ github.event_name == 'schedule' && 'both' || inputs.mode }}
+      FUZZ_MODE: ${{ github.event_name == 'schedule' && 'all' || inputs.mode }}
       MINIMIZE: ${{ github.event_name == 'schedule' && 'true' || inputs.minimize }}
       MAX_SAME_SIG: ${{ github.event_name == 'schedule' && '3' || inputs.max_same_signature }}
     steps:
@@ -50,7 +50,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            csmith libcsmith-dev clang lld nasm gcc-multilib libc6-dev-i386 binutils
+            csmith libcsmith-dev clang lld nasm gcc-multilib gcc-14 gcc-14-multilib libc6-dev-i386 binutils
 
       - name: Install cvise
         if: github.event_name == 'schedule' || inputs.minimize
