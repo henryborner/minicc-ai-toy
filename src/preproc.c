@@ -291,8 +291,12 @@ static const char *path_dirname(CcState *cc, const char *path)
         if (path[i] == '/' || path[i] == '\\')
             cut = i;
     }
-    if (cut < 0)
+    if (cut < 0) {
+        if (path[1] == ':' && ((path[0] >= 'A' && path[0] <= 'Z') ||
+                               (path[0] >= 'a' && path[0] <= 'z')))
+            return cc_strndup(cc, path, 2);
         return "";
+    }
     if (cut == 0) {
         char root[2];
         root[0] = path[0];

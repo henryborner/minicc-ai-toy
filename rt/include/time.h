@@ -1,10 +1,9 @@
 /* MiniOS MiniCC shared runtime - freestanding <time.h> (ISO C23 7.27).
  * 100% original MIT code.
  *
- * MiniOS has no Ring 3 RTC access, so the epoch is anchored at 1700000000
- * (2023-11-14T22:13:20Z) and advances with the millisecond uptime counter.
- * All calendar conversions are proleptic Gregorian and UTC (localtime() is
- * identical to gmtime()).
+ * Wall clock time is backed by the CMOS RTC via SYS_SYS_CTL(10) (with a
+ * fallback epoch at 1700000000 if unavailable).  All calendar conversions
+ * are proleptic Gregorian and UTC (localtime() is identical to gmtime()).
  */
 #ifndef MINICC_RT_TIME_H
 #define MINICC_RT_TIME_H

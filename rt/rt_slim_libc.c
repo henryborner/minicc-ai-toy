@@ -552,11 +552,35 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp) {
     if (nmemb > (size_t)0xFFFFFFFFu / size)
         return 0;
     total = size * nmemb;
-    while (got < total) {
-        int c = rt_getc(fp);
-        if (c == EOF)
-            break;
-        dst[got++] = (unsigned char)c;
+    if (fp->has_unget) {
+        dst[got++] = (unsigned char)fp->unget_ch;
+        fp->has_unget = 0;
+    }
+    if (rt_raw_fd(fp) >= 0) {
+        int raw = rt_raw_fd(fp);
+        while (got < total) {
+            size_t chunk = total - got;
+            int r;
+            if (chunk > 4096u)
+                chunk = 4096u;
+            r = sys_read(raw, dst + got, chunk);
+            if (r < 0) {
+                fp->flags |= RT_F_ERR;
+                break;
+            }
+            if (r == 0) {
+                fp->flags |= RT_F_EOF;
+                break;
+            }
+            got += (size_t)r;
+        }
+    } else {
+        while (got < total) {
+            int c = rt_getc(fp);
+            if (c == EOF)
+                break;
+            dst[got++] = (unsigned char)c;
+        }
     }
     return got / size;
 }
@@ -564,16 +588,24 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp) {
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *fp) {
     const unsigned char *src = (const unsigned char *)ptr;
     size_t total;
-    size_t i;
+    size_t done = 0;
 
     if (!ptr || !fp || !(fp->flags & RT_F_WRITE) || size == 0 || nmemb == 0)
         return 0;
     if (nmemb > (size_t)0xFFFFFFFFu / size)
         return 0;
     total = size * nmemb;
-    for (i = 0; i < total; i++) {
-        if (fputc(src[i], fp) == EOF)
-            return i / size;
+    while (done < total) {
+        size_t chunk = total - done;
+        int r;
+        if (chunk > 4096u)
+            chunk = 4096u;
+        r = rt_out_raw(fp, src + done, chunk);
+        if (r <= 0) {
+            fp->flags |= RT_F_ERR;
+            return done / size;
+        }
+        done += (size_t)r;
     }
     return nmemb;
 }
@@ -990,14 +1022,47 @@ int printf(const char *fmt, ...) {
 /* POSIX low-level I/O                                                       */
 /* ------------------------------------------------------------------------- */
 
-static void rt_norm_path(const char *in, char out[16]) {
+static void rt_norm_path(const char *in, char *out, size_t cap) {
     const char *base;
     const char *p;
-    int n = 0;
+    size_t n = 0;
 
-    if (!in) {
-        out[0] = 0;
+    if (!in || cap == 0) {
+        if (cap)
+            out[0] = 0;
         return;
+    }
+    if (((in[0] >= 'D' && in[0] <= 'G') || (in[0] >= 'd' && in[0] <= 'g')) && in[1] == ':') {
+        char drv = in[0];
+        if (drv >= 'a' && drv <= 'z')
+            drv = (char)(drv - 'a' + 'A');
+        p = in + 2;
+        while (*p == '/' || *p == '\\')
+            p++;
+        if (cap < 4) {
+            out[0] = 0;
+            return;
+        }
+        out[n++] = drv;
+        out[n++] = ':';
+        out[n++] = '/';
+        while (*p && n + 1 < cap) {
+            char c = *p++;
+            if (c == '\\')
+                c = '/';
+            if (c == '/' && n > 3 && out[n - 1] == '/')
+                continue;
+            out[n++] = c;
+        }
+        while (n > 3 && out[n - 1] == '/')
+            n--;
+        out[n] = 0;
+        return;
+    }
+    if ((in[0] == 'C' || in[0] == 'c') && in[1] == ':') {
+        in += 2;
+        while (*in == '/' || *in == '\\')
+            in++;
     }
     base = in;
     for (p = in; *p; p++) {
@@ -1006,7 +1071,7 @@ static void rt_norm_path(const char *in, char out[16]) {
     }
     while (base[0] == '.' && base[1] == '/')
         base += 2;
-    while (*base && n < 15) {
+    while (*base && n < 15 && n + 1 < cap) {
         char c = *base++;
         if (c >= 'a' && c <= 'z')
             c = (char)(c - 'a' + 'A');
@@ -1015,15 +1080,26 @@ static void rt_norm_path(const char *in, char out[16]) {
     out[n] = 0;
 }
 
+static void rt_sync_errno(int fallback) {
+    int ke = sys_last_errno();
+    errno = (ke > 0) ? ke : fallback;
+}
+
 int open(const char *path, int flags, ...) {
-    char name[16];
+    char name[256];
     int fd;
 
-    rt_norm_path(path, name);
-    if (!name[0])
+    rt_norm_path(path, name, sizeof(name));
+    if (!name[0]) {
+        errno = EINVAL;
         return -1;
+    }
     fd = sys_open_ex(name, (uint32_t)flags);
-    return fd < 0 ? -1 : fd + RT_FD_BASE;
+    if (fd < 0) {
+        rt_sync_errno(ENOENT);
+        return -1;
+    }
+    return fd + RT_FD_BASE;
 }
 
 int close(int fd) {
@@ -1033,8 +1109,10 @@ int close(int fd) {
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
-    if (!buf)
+    if (!buf) {
+        errno = EFAULT;
         return -1;
+    }
     if (fd == 0) {
         int c = sys_getchar();
         if (c < 0)
@@ -1042,11 +1120,16 @@ ssize_t read(int fd, void *buf, size_t count) {
         *(unsigned char *)buf = (unsigned char)c;
         return 1;
     }
-    if (fd < RT_FD_BASE)
+    if (fd < RT_FD_BASE) {
+        errno = EBADF;
         return -1;
+    }
     if (count > 0xFFFFu)
         count = 0xFFFFu;
-    return (ssize_t)sys_read(fd - RT_FD_BASE, buf, (uint32_t)count);
+    int r = sys_read(fd - RT_FD_BASE, buf, (uint32_t)count);
+    if (r < 0)
+        rt_sync_errno(EBADF);
+    return (ssize_t)r;
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
@@ -1061,7 +1144,10 @@ ssize_t write(int fd, const void *buf, size_t count) {
         return -1;
     if (count > 0xFFFFu)
         count = 0xFFFFu;
-    return (ssize_t)sys_write(fd - RT_FD_BASE, buf, (uint32_t)count);
+    int wr = sys_write(fd - RT_FD_BASE, buf, (uint32_t)count);
+    if (wr < 0)
+        rt_sync_errno(EIO);
+    return (ssize_t)wr;
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
@@ -1074,16 +1160,90 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 
 int unlink(const char *path) {
-    char name[16];
+    char name[256];
 
-    rt_norm_path(path, name);
+    rt_norm_path(path, name, sizeof(name));
     if (!name[0])
         return -1;
-    return sys_unlink(name) < 0 ? -1 : 0;
+    if (sys_unlink(name) < 0) {
+        rt_sync_errno(ENOENT);
+        return -1;
+    }
+    return 0;
 }
 
 int remove(const char *path) {
     return unlink(path);
+}
+
+int rename(const char *oldpath, const char *newpath) {
+    char on[256], nn[256];
+    struct minios_stat st;
+    char buf[128];
+    int in, out;
+    long left;
+
+    if (!oldpath || !newpath) {
+        errno = EINVAL;
+        return -1;
+    }
+    rt_norm_path(oldpath, on, sizeof(on));
+    rt_norm_path(newpath, nn, sizeof(nn));
+    if (!on[0] || !nn[0]) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (sys_rename(on, nn) == 0)
+        return 0;
+    char od = (on[1] == ':' && on[0] >= 'D' && on[0] <= 'G') ? on[0] : 'C';
+    char nd = (nn[1] == ':' && nn[0] >= 'D' && nn[0] <= 'G') ? nn[0] : 'C';
+    if (od == nd) {
+        /* Same mount: the syscall failed for its own reason (ENOENT,
+         * ENOTDIR, EBUSY...), so take the kernel's code. */
+        rt_sync_errno(EIO);
+        return -1;
+    }
+    if (sys_stat_file(on, &st) < 0 || st.kind == 4u) {
+        rt_sync_errno(ENOENT);
+        return -1;
+    }
+    in = sys_open_ex(on, 0);
+    if (in < 0) {
+        rt_sync_errno(ENOENT);
+        return -1;
+    }
+    out = sys_open_ex(nn, MINIOS_O_CREAT | MINIOS_O_TRUNC | MINIOS_O_WRITE);
+    if (out < 0) {
+        (void)sys_close(in);
+        return -1;
+    }
+    left = (long)st.size;
+    while (left > 0) {
+        uint32_t chunk = (left > (long)sizeof(buf)) ? (uint32_t)sizeof(buf)
+                                                    : (uint32_t)left;
+        int n = sys_read(in, buf, chunk);
+        int off = 0;
+        if (n <= 0)
+            break;
+        while (off < n) {
+            int w = sys_write(out, buf + off, (uint32_t)(n - off));
+            if (w <= 0)
+                break;
+            off += w;
+        }
+        if (off < n) {
+            left = -1;
+            break;
+        }
+        left -= n;
+    }
+    (void)sys_close(in);
+    (void)sys_close(out);
+    if (left != 0) {
+        (void)sys_unlink(nn);
+        return -1;
+    }
+    return sys_unlink(on) < 0 ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------------- */

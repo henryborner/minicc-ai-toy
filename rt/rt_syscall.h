@@ -48,6 +48,12 @@
 #define SYS_PROC_CTL     37
 #define SYS_SYS_CTL      38
 #define SYS_SPAWN_EX     39
+#define SYS_RENAME       40
+#define SYS_MKDIR        41
+#define SYS_RMDIR        42
+#define SYS_READDIR_PATH 43
+#define SYS_DISK_INFO    44
+#define SYS_NET          45
 
 #define MINIOS_PIPE_RESET       0
 #define MINIOS_PIPE_WRITE       1
@@ -76,14 +82,34 @@ struct minios_taskinfo {
 #define MINIOS_STAT_DEFINED
 struct minios_stat {
     uint32_t size;
-    uint32_t kind; /* 1 = MiniFS, 2 = RAMFS */
+    uint32_t kind; /* 1 = MiniFS, 2 = RAMFS, 3 = FAT32 file, 4 = FAT32 dir */
+};
+#endif
+
+#ifndef MINIOS_DISKINFO_DEFINED
+#define MINIOS_DISKINFO_DEFINED
+struct minios_diskinfo {
+    uint32_t present;
+    uint32_t mounted;
+    uint32_t total_sectors;
+    uint32_t total_kb;
+    uint32_t free_kb;
+    uint32_t cluster_bytes;
+    char model[44];
+    char label[16];
 };
 #endif
 
 #ifndef MINIOS_DIRENT_DEFINED
 #define MINIOS_DIRENT_DEFINED
+#ifndef MINIOS_NAME_MAX
+#define MINIOS_NAME_MAX 128
+#endif
+#ifndef MINIOS_PATH_MAX
+#define MINIOS_PATH_MAX 256
+#endif
 struct minios_dirent {
-    char name[16];
+    char name[128];
     uint32_t size;
     uint32_t kind;
 };
@@ -94,6 +120,20 @@ struct minios_dirent {
 struct minios_sysinfo {
     uint32_t ticks, uptime_s, free_frames, total_frames;
     uint32_t heap_used, tasks, last_module_ticks;
+};
+#endif
+
+#ifndef MINIOS_RTC_DEFINED
+#define MINIOS_RTC_DEFINED
+struct minios_rtc {
+    uint16_t year;   /* full year, e.g. 2026 */
+    uint8_t month;   /* 1..12 */
+    uint8_t day;     /* 1..31 */
+    uint8_t hour;    /* 0..23 */
+    uint8_t minute;  /* 0..59 */
+    uint8_t second;  /* 0..59 */
+    uint8_t wday;    /* 0=Sun..6=Sat */
+    uint8_t _pad;
 };
 #endif
 
@@ -319,8 +359,39 @@ static inline int sys_sys_ctl(uint32_t op, uint32_t arg1, uint32_t arg2) {
     return (int)(int32_t)minios_syscall3(SYS_SYS_CTL, op, arg1, arg2);
 }
 
+static inline int sys_rtc_get(struct minios_rtc *out) {
+    return sys_sys_ctl(10, (uint32_t)out, 0);
+}
+
+static inline int sys_last_errno(void) {
+    return sys_sys_ctl(15, 0, 0);
+}
+
 static inline int sys_spawn_ex(const struct minios_spawn_req *req) {
     return (int)(int32_t)minios_syscall1(SYS_SPAWN_EX, (uint32_t)req);
+}
+
+static inline int sys_rename(const char *old_name, const char *new_name) {
+    return (int)(int32_t)minios_syscall2(SYS_RENAME, (uint32_t)old_name,
+                                         (uint32_t)new_name);
+}
+
+static inline int sys_mkdir(const char *path) {
+    return (int)(int32_t)minios_syscall1(SYS_MKDIR, (uint32_t)path);
+}
+
+static inline int sys_rmdir(const char *path) {
+    return (int)(int32_t)minios_syscall1(SYS_RMDIR, (uint32_t)path);
+}
+
+static inline int sys_readdir_path(const char *path, uint32_t index,
+                                   struct minios_dirent *de) {
+    return (int)(int32_t)minios_syscall3(SYS_READDIR_PATH, (uint32_t)path,
+                                         index, (uint32_t)de);
+}
+
+static inline int sys_disk_info(struct minios_diskinfo *out) {
+    return (int)(int32_t)minios_syscall1(SYS_DISK_INFO, (uint32_t)out);
 }
 
 #endif /* MINICC_RT_SYSCALL_H */

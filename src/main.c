@@ -89,12 +89,12 @@ static void make_default_output(const char *src, char *out, int cap,
             base = p + 1;
     }
 
-    stem = (int)strlen(base);
-    for (p = base; *p; p++) {
-        if (*p == '.') {
-            stem = (int)(p - base);
-            break;
-        }
+    {
+        const char *dot = strrchr(base, '.');
+
+        stem = (int)strlen(base);
+        if (dot && dot != base)
+            stem = (int)(dot - base);
     }
     if (stem <= 0) {
         snprintf(out, (size_t)cap, "%s", ext);
@@ -474,7 +474,7 @@ done:
     rt_set_slim(0);
 #ifdef MINICC_GUEST
     {
-        char note[96];
+        char note[320];
         int n;
 
         if (run_mode)
@@ -483,8 +483,13 @@ done:
         else
             n = snprintf(note, sizeof(note), "[minicc] %s %s\n",
                          rc == 0 ? "OK" : "FAIL", output ? output : "?");
-        if (n > 0 && n < (int)sizeof(note))
+        if (n > 0) {
+            if (n >= (int)sizeof(note)) {
+                n = (int)sizeof(note) - 1;
+                note[n - 1] = '\n';
+            }
             (void)minios_serial_write(note, (unsigned int)n);
+        }
     }
 #endif
     free(sources);

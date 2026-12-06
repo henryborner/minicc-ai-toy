@@ -18,6 +18,11 @@
 #define MINIOS_EV_KEY        4
 #define MINIOS_EV_CLOSE      5
 #define MINIOS_EV_RESIZE     6
+#define MINIOS_EV_WHEEL      7
+
+#define MINIOS_CANVAS_FIXED_SIZE    1u
+#define MINIOS_CANVAS_CLOSE_CONFIRM 2u
+#define MINIOS_CANVAS_DESKTOP       4u
 
 /* ---- Special key codes (match gui.c special-key encoding) ---- */
 #define MINIOS_KEY_ESC    27
@@ -30,6 +35,22 @@
 #define MINIOS_KEY_DEL    0xFD
 #define MINIOS_KEY_PGUP   0xFE
 #define MINIOS_KEY_PGDN   0xFF
+#define MINIOS_KEY_F1     0xE1
+#define MINIOS_KEY_F2     0xE2
+#define MINIOS_KEY_F3     0xE3
+#define MINIOS_KEY_F4     0xE4
+#define MINIOS_KEY_F5     0xE5
+#define MINIOS_KEY_F6     0xE6
+#define MINIOS_KEY_F7     0xE7
+#define MINIOS_KEY_F8     0xE8
+#define MINIOS_KEY_F9     0xE9
+#define MINIOS_KEY_F10    0xEA
+#define MINIOS_KEY_F11    0xEB
+#define MINIOS_KEY_F12    0xEC
+
+#define MINIOS_MOD_SHIFT  1u
+#define MINIOS_MOD_CTRL   2u
+#define MINIOS_MOD_ALT    4u
 
 /* ---- Standard 16-colour VGA palette ---- */
 #define MINIOS_COL_BLACK        0
@@ -58,18 +79,43 @@
 #define MINIOS_PIPE_CLOSE_READ  4
 
 /* ---- Data structures ---- */
+#define MINIOS_FS_MINIFS     1u
+#define MINIOS_FS_RAMFS      2u
+#define MINIOS_FS_FAT32_FILE 3u
+#define MINIOS_FS_FAT32_DIR  4u
+
 #ifndef MINIOS_STAT_DEFINED
 #define MINIOS_STAT_DEFINED
 struct minios_stat {
     uint32_t size;
-    uint32_t kind; /* 1 = MiniFS, 2 = RAMFS */
+    uint32_t kind; /* MINIOS_FS_* */
+};
+#endif
+
+#ifndef MINIOS_DISKINFO_DEFINED
+#define MINIOS_DISKINFO_DEFINED
+struct minios_diskinfo {
+    uint32_t present;
+    uint32_t mounted;
+    uint32_t total_sectors;
+    uint32_t total_kb;
+    uint32_t free_kb;
+    uint32_t cluster_bytes;
+    char model[44];
+    char label[16];
 };
 #endif
 
 #ifndef MINIOS_DIRENT_DEFINED
 #define MINIOS_DIRENT_DEFINED
+#ifndef MINIOS_NAME_MAX
+#define MINIOS_NAME_MAX 128
+#endif
+#ifndef MINIOS_PATH_MAX
+#define MINIOS_PATH_MAX 256
+#endif
 struct minios_dirent {
-    char name[16];
+    char name[128];
     uint32_t size;
     uint32_t kind;
 };
@@ -80,6 +126,20 @@ struct minios_dirent {
 struct minios_sysinfo {
     uint32_t ticks, uptime_s, free_frames, total_frames;
     uint32_t heap_used, tasks, last_module_ticks;
+};
+#endif
+
+#ifndef MINIOS_RTC_DEFINED
+#define MINIOS_RTC_DEFINED
+struct minios_rtc {
+    uint16_t year;   /* full year, e.g. 2026 */
+    uint8_t month;   /* 1..12 */
+    uint8_t day;     /* 1..31 */
+    uint8_t hour;    /* 0..23 */
+    uint8_t minute;  /* 0..59 */
+    uint8_t second;  /* 0..59 */
+    uint8_t wday;    /* 0=Sun..6=Sat */
+    uint8_t _pad;
 };
 #endif
 
@@ -132,6 +192,11 @@ static inline uint8_t minios_gray(uint8_t level) {
     return (uint8_t)(232u + (level * 23u + 127u) / 255u);
 }
 
+#define MINIOS_COLOR_RGB32 0x01000000u
+static inline uint32_t minios_rgb32(uint8_t r, uint8_t g, uint8_t b) {
+    return MINIOS_COLOR_RGB32 | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
 /* ---- Process / system control ---- */
 uint32_t minios_ticks_ms(void);
 void minios_sleep_ms(uint32_t ms);
@@ -144,11 +209,14 @@ int minios_stop(int pid);
 int minios_cont(int pid);
 void minios_reboot(void);
 void minios_halt(void);
+void minios_shutdown(void);
 int minios_theme(int dark);
+int minios_get_theme(void);
 int minios_open_win(int which);
 int minios_new_console(void);
 int minios_console_size(int *cols, int *rows);
 int minios_kdiag(const char *cmd);
+int minios_rtc_get(struct minios_rtc *out);
 
 /* ---- Process spawning ---- */
 int minios_spawn(const char *name);
@@ -168,6 +236,10 @@ int minios_poll_ctrl_c(void);
 /* ---- Filesystem ---- */
 int minios_stat(const char *name, struct minios_stat *st);
 int minios_readdir(uint32_t index, struct minios_dirent *de);
+int minios_mkdir(const char *path);
+int minios_rmdir(const char *path);
+int minios_readdir_path(const char *path, uint32_t index, struct minios_dirent *de);
+int minios_disk_info(struct minios_diskinfo *out);
 
 /* ---- System information ---- */
 int minios_sysinfo(struct minios_sysinfo *si);
@@ -187,11 +259,176 @@ void minios_canvas_box(int x, int y, int w, int h, uint32_t color);
 void minios_canvas_circle(int x, int y, int r, uint32_t color, int fill);
 void minios_canvas_text(int x, int y, const char *text, uint32_t color);
 void minios_canvas_blit(int x, int y, int w, int h, const uint8_t *pixels);
+void minios_canvas_blit32(int x, int y, int w, int h, const uint32_t *pixels);
 void minios_canvas_batch(int on);
 void minios_canvas_present(void);
 int minios_canvas_event(struct minios_canvas_event *ev);
 void minios_canvas_size(int *w, int *h);
 void minios_screen_size(int *w, int *h);
 int minios_canvas_capture(int on);
+int minios_canvas_config(int w, int h, int min_w, int min_h, uint32_t flags);
+int minios_canvas_set_title(const char *title);
+int minios_clip_set(const char *buf, uint32_t len);
+int minios_clip_get(char *buf, uint32_t max);
+static inline int minios_canvas_wait(uint32_t timeout_ms) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(25u), "b"(13u), "c"(timeout_ms)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
+static inline int minios_klog_read(char *buf, uint32_t cap) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(11u), "c"((uint32_t)buf), "d"(cap)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
+static inline int minios_uptime_us(uint64_t *out_us) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(12u), "c"((uint32_t)out_us)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
+static inline uint32_t minios_tsc_khz(void) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(13u)
+                         : "memory", "cc");
+    return ret;
+}
+
+static inline int minios_disk_info_vol(uint32_t vol_idx, struct minios_diskinfo *out) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(14u), "c"(vol_idx), "d"((uint32_t)out)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
+static inline int minios_last_errno(void) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(15u)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
+/* ---- Network (SYS_NET) ---- */
+#define MINIOS_SYS_NET 45u
+#define MINIOS_NET_OP_INFO        (0u)
+#define MINIOS_NET_OP_PING        (1u)
+#define MINIOS_NET_OP_SET_CFG     (2u)
+#define MINIOS_NET_OP_UDP         (3u)
+#define MINIOS_NET_OP_DNS         (4u)
+#define MINIOS_NET_OP_TCP_CONNECT (5u)
+#define MINIOS_NET_OP_TCP_SEND    (6u)
+#define MINIOS_NET_OP_TCP_RECV    (7u)
+#define MINIOS_NET_OP_TCP_CLOSE   (8u)
+
+#ifndef MINIOS_NET_DEFINED
+#define MINIOS_NET_DEFINED
+struct minios_netinfo {
+    uint32_t present;
+    uint32_t link_up;
+    uint32_t ip;        /* host order: (a<<24)|(b<<16)|(c<<8)|d */
+    uint32_t gateway;
+    uint32_t netmask;
+    uint32_t tx_pkts;
+    uint32_t rx_pkts;
+    uint8_t  mac[6];
+    uint8_t  pad[2];
+    uint32_t reserved;  /* keep sizeof == 40 */
+};
+
+struct minios_udp_req {
+    uint32_t dst_ip;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t tx_ptr;
+    uint32_t tx_len;
+    uint32_t rx_ptr;
+    uint32_t rx_cap;
+    uint32_t timeout_ms;
+    uint32_t pad;       /* keep sizeof == 32 */
+};
+
+struct minios_dns_req {
+    char     host[128];
+    uint32_t dns_ip;
+    uint32_t timeout_ms;
+    uint32_t out_ip;
+    uint16_t dns_port;  /* 0 = default 53 */
+    uint16_t pad;       /* keep sizeof == 144 */
+};
+
+struct minios_tcp_req {
+    uint32_t dst_ip;
+    uint16_t dst_port;
+    uint16_t handle;
+    uint32_t buf_ptr;
+    uint32_t len;
+    uint32_t timeout_ms;
+    uint32_t pad;       /* keep sizeof == 24 */
+};
+#endif
+
+
+/* ---- Audio (SYS_HW_IO ops 3..6, Sound Blaster 16 PCM) ---- */
+#ifndef MINIOS_AUDIO_DEFINED
+#define MINIOS_AUDIO_DEFINED
+struct minios_audio_info {
+    uint32_t present;
+    uint32_t dsp_major;
+    uint32_t dsp_minor;
+    uint32_t playing;
+    uint32_t rate;
+    uint32_t bits;
+    uint32_t channels;
+    uint32_t volume;
+    uint32_t queued_bytes;
+    uint32_t buf_cap;
+    uint32_t irq_count;
+    uint32_t muted;
+};
+static inline int minios_audio_info(struct minios_audio_info *out) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80" : "=a"(ret)
+                         : "a"(28u), "b"(3u), "c"((uint32_t)out), "d"(0u)
+                         : "memory", "cc");
+    return (int)ret;
+}
+static inline int minios_audio_config(uint32_t rate, uint32_t bits, uint32_t channels) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80" : "=a"(ret)
+                         : "a"(28u), "b"(4u), "c"(rate), "d"(((channels & 0xFFu) << 8) | (bits & 0xFFu))
+                         : "memory", "cc");
+    return (int)ret;
+}
+static inline int minios_audio_write(const void *pcm, uint32_t len) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80" : "=a"(ret)
+                         : "a"(28u), "b"(5u), "c"((uint32_t)pcm), "d"(len)
+                         : "memory", "cc");
+    return (int)ret;
+}
+static inline int minios_audio_ctl(uint32_t cmd, uint32_t val) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80" : "=a"(ret)
+                         : "a"(28u), "b"(6u), "c"(cmd), "d"(val)
+                         : "memory", "cc");
+    return (int)ret;
+}
+#endif
 
 #endif /* MINIOS_RT_MINIOS_H */

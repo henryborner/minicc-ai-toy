@@ -1,10 +1,10 @@
 /* MiniOS MiniCC shared runtime - freestanding <time.h> (ISO C23 7.27).
  * 100% original MIT code.
  *
- * MiniOS gives Ring 3 no RTC access, so the wall clock is anchored at
- * 1700000000 (2023-11-14T22:13:20Z) and advances with the millisecond
- * uptime counter.  Calendar conversions use the proleptic Gregorian
- * calendar and are always UTC, so localtime() == gmtime().
+ * Wall clock time reads the real hardware CMOS RTC via SYS_SYS_CTL(10),
+ * falling back to 1700000000 + uptime only if RTC is unavailable.
+ * Calendar conversions use the proleptic Gregorian calendar and are always
+ * UTC, so localtime() == gmtime().
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -84,12 +84,30 @@ static void rt_fill_tm(long long secs, struct tm *out) {
 /* clocks                                                                    */
 /* ------------------------------------------------------------------------- */
 
+static time_t rt_wall_seconds(void) {
+    struct minios_rtc r;
+
+    if (sys_rtc_get(&r) == 0 &&
+        r.year >= 1970u && r.year <= 2099u &&
+        r.month >= 1u && r.month <= 12u &&
+        r.day >= 1u && r.day <= 31u &&
+        r.hour < 24u && r.minute < 60u && r.second < 60u) {
+        long long days = rt_days_from_civil((long long)r.year,
+                                            (int)r.month, (int)r.day);
+        return (time_t)(days * RT_SECS_PER_DAY +
+                        (long long)r.hour * 3600LL +
+                        (long long)r.minute * 60LL +
+                        (long long)r.second);
+    }
+    return RT_EPOCH_BASE + (time_t)(sys_ticks_ms() / 1000u);
+}
+
 clock_t clock(void) {
     return (clock_t)sys_ticks_ms();
 }
 
 time_t time(time_t *tloc) {
-    time_t now = RT_EPOCH_BASE + (time_t)(sys_ticks_ms() / 1000u);
+    time_t now = rt_wall_seconds();
 
     if (tloc)
         *tloc = now;
@@ -103,7 +121,7 @@ int timespec_get(struct timespec *ts, int base) {
         return 0;
     ms = sys_ticks_ms();
     if (base == TIME_UTC) {
-        ts->tv_sec = RT_EPOCH_BASE + (time_t)(ms / 1000u);
+        ts->tv_sec = rt_wall_seconds();
     } else if (base == TIME_MONOTONIC) {
         ts->tv_sec = (time_t)(ms / 1000u);
     } else {

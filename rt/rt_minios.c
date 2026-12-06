@@ -197,8 +197,57 @@ void minios_canvas_blit(int x, int y, int w, int h, const uint8_t *pixels) {
     rt_canvas_cmd(&cmd);
 }
 
+void minios_canvas_blit32(int x, int y, int w, int h, const uint32_t *pixels) {
+    struct minios_canvas_cmd cmd;
+    if (!pixels || w <= 0 || h <= 0)
+        return;
+    cmd.op = 10;
+    cmd.x = (uint32_t)x;
+    cmd.y = (uint32_t)y;
+    cmd.w = (uint32_t)w;
+    cmd.h = (uint32_t)h;
+    cmd.color = 0;
+    cmd.text = (const char *)pixels;
+    cmd.len = (uint32_t)w * (uint32_t)h * 4u;
+    rt_canvas_cmd(&cmd);
+}
+
 int minios_canvas_capture(int on) {
     return sys_canvas_ctl(8, (const char *)(uintptr_t)(on ? 1u : 0u));
+}
+
+int minios_canvas_config(int w, int h, int min_w, int min_h, uint32_t flags) {
+    struct { uint32_t w, h, min_w, min_h, flags; } cfg;
+    cfg.w = (w > 0) ? (uint32_t)w : 0u;
+    cfg.h = (h > 0) ? (uint32_t)h : 0u;
+    cfg.min_w = (min_w > 0) ? (uint32_t)min_w : 0u;
+    cfg.min_h = (min_h > 0) ? (uint32_t)min_h : 0u;
+    cfg.flags = flags;
+    return sys_canvas_ctl(9, (const char *)&cfg);
+}
+
+int minios_canvas_set_title(const char *title) {
+    if (!title)
+        return -1;
+    return sys_canvas_ctl(10, title);
+}
+
+int minios_clip_set(const char *buf, uint32_t len) {
+    struct { const char *buf; uint32_t len; } req;
+    if (!buf)
+        return -1;
+    req.buf = buf;
+    req.len = len;
+    return sys_canvas_ctl(11, (const char *)&req);
+}
+
+int minios_clip_get(char *buf, uint32_t max) {
+    struct { char *buf; uint32_t max; } req;
+    if (!buf || max == 0)
+        return -1;
+    req.buf = buf;
+    req.max = max;
+    return sys_canvas_ctl(12, (const char *)&req);
 }
 
 void minios_yield(void) {
@@ -237,8 +286,16 @@ void minios_halt(void) {
     (void)sys_sys_ctl(2, 0, 0);
 }
 
+void minios_shutdown(void) {
+    (void)sys_sys_ctl(8, 0, 0);
+}
+
 int minios_theme(int dark) {
     return sys_sys_ctl(3, (uint32_t)dark, 0);
+}
+
+int minios_get_theme(void) {
+    return sys_sys_ctl(9, 0, 0);
 }
 
 int minios_open_win(int which) {
@@ -266,6 +323,12 @@ int minios_kdiag(const char *cmd) {
     return sys_sys_ctl(7, (uint32_t)(uintptr_t)cmd, 0);
 }
 
+int minios_rtc_get(struct minios_rtc *out) {
+    if (!out)
+        return -1;
+    return sys_rtc_get(out);
+}
+
 int minios_spawn_ex(const struct minios_spawn_req *req) {
     if (!req)
         return -1;
@@ -282,6 +345,30 @@ int minios_readdir(uint32_t index, struct minios_dirent *de) {
     if (!de)
         return 0;
     return sys_readdir_idx(index, de);
+}
+
+int minios_mkdir(const char *path) {
+    if (!path)
+        return -1;
+    return sys_mkdir(path);
+}
+
+int minios_rmdir(const char *path) {
+    if (!path)
+        return -1;
+    return sys_rmdir(path);
+}
+
+int minios_readdir_path(const char *path, uint32_t index, struct minios_dirent *de) {
+    if (!de)
+        return 0;
+    return sys_readdir_path(path, index, de);
+}
+
+int minios_disk_info(struct minios_diskinfo *out) {
+    if (!out)
+        return -1;
+    return sys_disk_info(out);
 }
 
 int minios_sysinfo(struct minios_sysinfo *si) {

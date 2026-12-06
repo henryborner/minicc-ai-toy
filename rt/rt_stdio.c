@@ -14,7 +14,7 @@
 
 #include "rt_syscall.h"
 
-static void rt_norm_path(const char *in, char out[16]);
+static void rt_norm_path(const char *in, char *out, size_t cap);
 
 #define RT_FD_BASE 3
 
@@ -419,9 +419,9 @@ FILE *fopen(const char *path, const char *mode) {
     if (mode[0] == 'w') {
         for (const char *p = mode + 1; *p; p++) {
             if (*p == 'x') {
-                char name[16];
+                char name[256];
                 struct minios_stat st;
-                rt_norm_path(path, name);
+                rt_norm_path(path, name, sizeof(name));
                 if (name[0] && sys_stat_file(name, &st) == 0) {
                     errno = EEXIST;
                     return NULL;
@@ -542,19 +542,23 @@ int remove(const char *path) {
     return unlink(path);
 }
 
+static void rt_sync_errno(int fallback);
+
 int rename(const char *oldpath, const char *newpath) {
-    char on[16];
-    char nn[16];
+    char on[256];
+    char nn[256];
     struct minios_stat st;
     char buf[128];
     int in;
     int out;
     long left;
 
-    rt_norm_path(oldpath, on);
-    rt_norm_path(newpath, nn);
-    if (!on[0] || !nn[0])
+    rt_norm_path(oldpath, on, sizeof(on));
+    rt_norm_path(newpath, nn, sizeof(nn));
+    if (!on[0] || !nn[0]) {
+        errno = EINVAL;
         return -1;
+    }
     if (strcmp(on, nn) == 0) {
         if (sys_stat_file(on, &st) < 0) {
             errno = ENOENT;
@@ -563,19 +567,37 @@ int rename(const char *oldpath, const char *newpath) {
         return 0;
     }
     if (sys_stat_file(on, &st) < 0) {
-        errno = ENOENT;
+        rt_sync_errno(ENOENT);
         return -1;
     }
 
+    if (sys_rename(on, nn) == 0)
+        return 0;
+    /* Only fall back to copy+delete across volumes.  A failure on the same
+     * volume is the answer (ENOENT/EISDIR/ENOTEMPTY/ENODEV/MOVED...): copying
+     * there would run the copy loop against a directory or an unmounted
+     * drive and report a misleading ENOENT/ENOSPC instead. */
+    {
+        char od = (on[1] == ':' && on[0] >= 'D' && on[0] <= 'G') ? on[0] : 'C';
+        char nd = (nn[1] == ':' && nn[0] >= 'D' && nn[0] <= 'G') ? nn[0] : 'C';
+        if (od == nd) {
+            rt_sync_errno(EIO);
+            return -1;
+        }
+    }
+    if (st.kind == 4u) {          /* directories cannot be copied this way */
+        errno = EISDIR;
+        return -1;
+    }
     in = sys_open_ex(on, 0);
     if (in < 0) {
-        errno = ENOENT;
+        rt_sync_errno(ENOENT);
         return -1;
     }
     out = sys_open_ex(nn, MINIOS_O_CREAT | MINIOS_O_TRUNC | MINIOS_O_WRITE);
     if (out < 0) {
         (void)sys_close(in);
-        errno = ENOSPC;
+        rt_sync_errno(ENOSPC);
         return -1;
     }
 
@@ -605,11 +627,11 @@ int rename(const char *oldpath, const char *newpath) {
 
     if (left != 0) {
         (void)sys_unlink(nn);
-        errno = EIO;
+        rt_sync_errno(EIO);
         return -1;
     }
     if (sys_unlink(on) < 0) {
-        errno = EIO;
+        rt_sync_errno(EIO);
         return -1;
     }
     return 0;
@@ -624,15 +646,50 @@ void rt_fini(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Flat MiniOS path normalization: strip leading '/' and "./", take the last */
-/* path component, uppercase, max 15 characters.                             */
+/* MiniOS path normalization: keep uppercase D:/... paths intact (up to      */
+/* cap-1 bytes) while normalizing C:/ and bare paths to 15-char flat names.  */
 /* ------------------------------------------------------------------------- */
 
-static void rt_norm_path(const char *in, char out[16]) {
-    int n = 0;
-    if (!in) {
-        out[0] = 0;
+static void rt_norm_path(const char *in, char *out, size_t cap) {
+    size_t n = 0;
+    if (!in || cap == 0) {
+        if (cap)
+            out[0] = 0;
         return;
+    }
+
+    if (((in[0] >= 'D' && in[0] <= 'G') || (in[0] >= 'd' && in[0] <= 'g')) && in[1] == ':') {
+        char drv = in[0];
+        if (drv >= 'a' && drv <= 'z')
+            drv = (char)(drv - 'a' + 'A');
+        const char *p = in + 2;
+        while (*p == '/' || *p == '\\')
+            p++;
+        if (cap < 4) {
+            out[0] = 0;
+            return;
+        }
+        out[n++] = drv;
+        out[n++] = ':';
+        out[n++] = '/';
+        while (*p && n + 1 < cap) {
+            char c = *p++;
+            if (c == '\\')
+                c = '/';
+            if (c == '/' && n > 3 && out[n - 1] == '/')
+                continue;
+            out[n++] = c;
+        }
+        while (n > 3 && out[n - 1] == '/')
+            n--;
+        out[n] = 0;
+        return;
+    }
+
+    if ((in[0] == 'C' || in[0] == 'c') && in[1] == ':') {
+        in += 2;
+        while (*in == '/' || *in == '\\')
+            in++;
     }
 
     while (*in == '/' || (in[0] == '.' && in[1] == '/')) {
@@ -650,7 +707,7 @@ static void rt_norm_path(const char *in, char out[16]) {
     while (base[0] == '.' && base[1] == '/')
         base += 2;
 
-    while (*base && n < 15) {
+    while (*base && n < 15 && n + 1 < cap) {
         char c = *base++;
         if (c >= 'a' && c <= 'z')
             c = (char)(c - 'a' + 'A');
@@ -663,14 +720,23 @@ static void rt_norm_path(const char *in, char out[16]) {
 /* POSIX low-level I/O                                                       */
 /* ------------------------------------------------------------------------- */
 
+static void rt_sync_errno(int fallback) {
+    int ke = sys_last_errno();
+    errno = (ke > 0) ? ke : fallback;
+}
+
 int open(const char *path, int flags, ...) {
-    char name[16];
-    rt_norm_path(path, name);
-    if (!name[0])
+    char name[256];
+    rt_norm_path(path, name, sizeof(name));
+    if (!name[0]) {
+        errno = EINVAL;
         return -1;
+    }
     int fd = sys_open_ex(name, (uint32_t)flags);
-    if (fd < 0)
+    if (fd < 0) {
+        rt_sync_errno(ENOENT);
         return -1;
+    }
     return fd + RT_FD_BASE;
 }
 
@@ -694,7 +760,10 @@ ssize_t read(int fd, void *buf, size_t count) {
         return -1;
     if (count > 0xFFFFu)
         count = 0xFFFFu;
-    return (ssize_t)sys_read(fd - RT_FD_BASE, buf, (uint32_t)count);
+    int rr = sys_read(fd - RT_FD_BASE, buf, (uint32_t)count);
+    if (rr < 0)
+        rt_sync_errno(EBADF);
+    return (ssize_t)rr;
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
@@ -709,7 +778,10 @@ ssize_t write(int fd, const void *buf, size_t count) {
         return -1;
     if (count > 0xFFFFu)
         count = 0xFFFFu;
-    return (ssize_t)sys_write(fd - RT_FD_BASE, buf, (uint32_t)count);
+    int wr = sys_write(fd - RT_FD_BASE, buf, (uint32_t)count);
+    if (wr < 0)
+        rt_sync_errno(EIO);
+    return (ssize_t)wr;
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
@@ -720,11 +792,15 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 
 int unlink(const char *path) {
-    char name[16];
-    rt_norm_path(path, name);
+    char name[256];
+    rt_norm_path(path, name, sizeof(name));
     if (!name[0])
         return -1;
-    return sys_unlink(name) < 0 ? -1 : 0;
+    if (sys_unlink(name) < 0) {
+        rt_sync_errno(ENOENT);
+        return -1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
