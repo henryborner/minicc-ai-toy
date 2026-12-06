@@ -45,15 +45,15 @@ Audited against WG14 N3220 (the C23 working draft).
 |---|---|
 | `__STDC_VERSION__` | `202311L` |
 | ISO C23 headers | **30 / 31** — only `<threads.h>` exempt via `__STDC_NO_THREADS__ == 1` |
-| Runtime exports | **440** (`rt_blob.bin` = **59,600 B**) |
-| Slim runtime exports | **129** (`rt_slim_blob.bin` = **8,624 B**) |
+| Runtime exports | **454** (`rt_blob.bin` = **61,088 B**) |
+| Slim runtime exports | **144** (`rt_slim_blob.bin` = **10,160 B**) |
 | Integer types | `_BitInt(1..256)` |
 | Floating point | Hardware x87 `<fenv.h>`, `_Complex` + `<complex.h>` |
 | Formatting | Pure-integer Dragon4 `printf` / `snprintf` |
 | C23 features | `#embed`, `constexpr`, `typeof` / `typeof_unqual` / `auto`, `_Generic`, `_Atomic`, `_BitInt`, `<stdbit.h>`, `<stdckdint.h>` |
 | Other language features | VLAs, bit-fields, packed/aligned GNU attributes, full dual-syntax inline and standalone assembly |
 
-The 440 exports cover the runtime blob embedded into every generated executable: string/memory, stdio (including Dragon4 float formatting and `scanf`), malloc, wide strings, math, complex, bit-int helpers, `setjmp`, signals, time, locale, and the MiniOS syscall wrappers.
+The 454 exports cover the runtime blob embedded into every generated executable: string/memory, stdio (including Dragon4 float formatting and `scanf`), malloc, wide strings, math, complex, bit-int helpers, `setjmp`, signals, time, locale, and the MiniOS syscall wrappers.
 
 ### `--slim` lightweight runtime profile (`M20`)
 
@@ -61,10 +61,10 @@ The 440 exports cover the runtime blob embedded into every generated executable:
 
 | Property | Full runtime | `--slim` runtime |
 |---|---|---|
-| Blob | `rt_blob.bin` **59,600 B** | `rt_slim_blob.bin` **8,624 B** |
-| Exports | 440 | 129 |
-| `HELLO.C -O1` `.MEX` | 60,592 B (UMPZ **31,455 B**) | **9,616 B** (UMPZ **5,630 B**) |
-| `DRAW.C -O1` `.MEX` | 60,560 B (UMPZ **31,375 B**) | **9,584 B** (UMPZ **5,556 B**) |
+| Blob | `rt_blob.bin` **61,088 B** | `rt_slim_blob.bin` **10,160 B** |
+| Exports | 454 | 144 |
+| `HELLO.C -O1` `.MEX` | 63,008 B (UMPZ **32,407 B**) | **12,080 B** (UMPZ **6,716 B**) |
+| `DRAW.C -O1` `.MEX` | 62,976 B (UMPZ **32,334 B**) | **12,048 B** (UMPZ **6,636 B**) |
 | Formatting | Dragon4 floats, `scanf` | integer/string/char/hex/pointer `printf` |
 | 64-bit arithmetic | full helper set | `__udivdi3` / `__umoddi3` / `__divdi3` / `__moddi3` |
 
