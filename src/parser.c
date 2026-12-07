@@ -4128,9 +4128,17 @@ static Node *make_assign(Parser *p, Op op, Node *lhs, Node *rhs, Token *tok)
 {
     Node *n = make_assign_raw(p, op, lhs, rhs, tok);
 
-    if (p->func && n && n->type && cc_bitint_wide(n->type) &&
-        op != OP_ASSIGN)
-        n->bi_tmp1 = alloc_temp(p, n->type->size, n->type->align);
+    if (p->func && n && n->type && op != OP_ASSIGN) {
+        /* The operation is performed in the usual-arithmetic common type, so
+         * a narrow LHS combined with a wide _BitInt(>64) RHS also needs wide
+         * temporaries (ISO C23 6.5.16.2; `/=`, `%=`). */
+        Type *op_ty = (n->cast_ty && cc_bitint_wide(n->cast_ty)) ? n->cast_ty
+                                                                  : n->type;
+        if (cc_bitint_wide(op_ty)) {
+            n->bi_tmp1 = alloc_temp(p, op_ty->size, op_ty->align);
+            n->bi_tmp2 = alloc_temp(p, op_ty->size, op_ty->align);
+        }
+    }
     /* ISO C23 `_Complex` assignment / compound assignment (M15d). */
     if (p->func && n && n->lhs && n->lhs->type &&
         (cc_is_complex(n->lhs->type) ||

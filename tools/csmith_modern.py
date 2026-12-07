@@ -1095,11 +1095,24 @@ class RandomProgramBuilder:
                 else:
                     lines.append("    %s %s (%s);" % (lhs, op, rhs))
             else:
-                # Pick ANY integer RHS type (32-bit unsigned, 64-bit signed, 64-bit unsigned, narrow, etc.)
-                rty = self.pick_scalar(int_only=True, exclude_wide=True)
-                if rty.kind == "bool":
-                    rty = STD_TYPES[6]
-                rhs = _lit_for_type(self.r, rty, small=True, nonzero=True)
+                # ISO C23 6.5.16.2 performs `/=` and `%=` in the usual
+                # arithmetic common type.  A wide _BitInt(>64) divisor must not
+                # be truncated to the LHS width first: 2^40 becomes 0 (SIGFPE)
+                # and an unsigned divisor changes the signed quotient.  Use
+                # such divisors for half of the narrow-LHS cases.
+                mode = self.r.rnd(4)
+                if mode == 0:
+                    w = self.r.pick((65, 80, 96, 128))
+                    sh = self.r.randint(32, w - 2)
+                    rhs = "((unsigned _BitInt(%d))1uwb << %d)" % (w, sh)
+                elif mode == 1:
+                    w = self.r.pick((65, 96, 128))
+                    rhs = "((unsigned _BitInt(%d))%d)" % (w, self.r.randint(3, 9))
+                else:
+                    rty = self.pick_scalar(int_only=True, exclude_wide=True)
+                    if rty.kind == "bool":
+                        rty = STD_TYPES[6]
+                    rhs = _lit_for_type(self.r, rty, small=True, nonzero=True)
                 if lty.is_signed_int:
                     _with_clamped_lhs(
                         "__LHS__ = %s" % _lit_for_type(self.r, lty, small=True),

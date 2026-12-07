@@ -716,6 +716,84 @@ static void bi_gen_assign(CgGen *g, Node *n)
     bi_dst_eax(g, n);
 }
 
+/* ISO C23 6.5.16.2: `x /= w` / `x %= w` with a wide _BitInt(>64) right
+ * operand must perform the operation in the usual-arithmetic common type and
+ * only then convert back to the narrow LHS type.  Truncating the divisor to
+ * the LHS width first is wrong (e.g. 2^40 becomes 0, and an unsigned divisor
+ * that does not fit the signed LHS changes the quotient). */
+void cg_bi_gen_narrow_assign(CgGen *g, Node *n)
+{
+    Type *lt = n->lhs ? n->lhs->type : NULL;
+    Type *ct = n->cast_ty;
+    int is_div = (n->op == OP_DIV_ASSIGN);
+
+    if (!lt || !ct || ct->kind != TY_BITINT || ct->bitint_width <= 64 ||
+        n->bi_tmp1 == 0 || n->bi_tmp2 == 0) {
+        cg_err(g, n,
+               "internal error: missing wide temporary for compound assignment");
+        emit_xor_eax_eax(g);
+        return;
+    }
+
+    /* Evaluate the lvalue exactly once and keep its address on the stack. */
+    cg_gen_addr(g, n->lhs);
+    emit_push_eax(g);                   /* [esp] = destination address */
+    emit_mov_ecx_eax(g);
+    cg_load_ecx(g, lt);                 /* old LHS in EDX:EAX (or EAX) */
+    if (!cg_i64_type(lt)) {
+        if (lt->is_unsigned || lt->kind == TY_BOOL || lt->kind == TY_PTR)
+            emit8(g, 0x31), emit8(g, 0xD2); /* xor edx, edx */
+        else
+            emit8(g, 0x99);             /* cdq */
+    }
+
+    /* tmp1 = (common type)lhs */
+    b_push_imm(g, (lt->is_unsigned || lt->kind == TY_BOOL ||
+                   lt->kind == TY_PTR) ? 1 : 0);
+    emit8(g, 0x52);                     /* push edx */
+    emit8(g, 0x50);                     /* push eax */
+    b_push_imm(g, ct->is_unsigned ? 1 : 0);
+    b_push_imm(g, ct->bitint_width);
+    emit_lea_eax_ebp(g, n->bi_tmp1);
+    emit_push_eax(g);
+    b_call_rt(g, "__bi_from_i64", n);
+    b_add_esp(g, 24);
+
+    /* tmp2 = (common type)rhs */
+    emit_lea_eax_ebp(g, n->bi_tmp2);
+    emit_push_eax(g);
+    cg_bi_eval_to_ptr(g, n->rhs, ct);
+    b_add_esp(g, 4);
+
+    /* __bi_divmod(q, r, a, b, bits, uns).  Outputs may alias the inputs; the
+     * runtime copies a and b before writing the results. */
+    b_push_imm(g, ct->is_unsigned ? 1 : 0);
+    b_push_imm(g, ct->bitint_width);
+    b_push_frame(g, n->bi_tmp2);        /* b */
+    b_push_frame(g, n->bi_tmp1);        /* a */
+    if (is_div) {
+        emit8(g, 0x6A);
+        emit8(g, 0x00);                 /* push 0 (no remainder output) */
+        b_push_frame(g, n->bi_tmp1);    /* q = tmp1 */
+    } else {
+        b_push_frame(g, n->bi_tmp2);    /* r = tmp2 */
+        emit8(g, 0x6A);
+        emit8(g, 0x00);                 /* push 0 (no quotient output) */
+    }
+    b_call_rt(g, "__bi_divmod", n);
+    b_add_esp(g, 24);
+
+    /* The low bits are the correct truncation to the LHS type. */
+    emit8(g, 0x8B);
+    emit8(g, 0x0C);
+    emit8(g, 0x24);                     /* mov ecx, [esp] (destination) */
+    emit_lea_eax_ebp(g, is_div ? n->bi_tmp1 : n->bi_tmp2);
+    cg_load(g, lt);
+    cg_convert_to(g, lt, lt);           /* normalizes _Bool / narrow _BitInt */
+    cg_store_ecx(g, lt);
+    b_add_esp(g, 4);                    /* drop destination address */
+}
+
 static void bi_gen_incdec(CgGen *g, Node *n)
 {
     Type *t = n->lhs->type;

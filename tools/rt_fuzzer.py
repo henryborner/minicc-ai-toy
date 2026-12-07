@@ -318,6 +318,45 @@ static int test_complex(void *hf, int iters) {
             }
         }
     }
+    /* Overflow-region zero-component probes: once |Re| >= 1420, sinh/cosh
+     * overflow to +-Inf; Inf * 0 must remain +-0 instead of NaN.  The random
+     * loop above clamps |x| > 800 to 710, so exercise this corner directly. */
+    {
+        static const double ovf_probes[][2] = {
+            {1500.0, 0.0}, {-1500.0, 0.0}, {1500.0, -0.0}, {-1500.0, -0.0},
+            {0.0, 1500.0}, {-0.0, 1500.0}, {0.0, -1500.0}, {-0.0, -1500.0},
+            {1.0 / 0.0, 0.0}, {-1.0 / 0.0, 0.0}
+        };
+        static const struct { const char *name; cfn1 ref; } ovf_ops[] = {
+            {"csinh", csinh}, {"ccosh", ccosh}, {"csin", csin}, {"ccos", ccos}
+        };
+        for (size_t k = 0; k < sizeof(ovf_ops) / sizeof(ovf_ops[0]); k++) {
+            cfn1 fn = (cfn1)LOAD(hf, ovf_ops[k].name);
+            if (!fn) continue;
+            for (size_t i = 0; i < sizeof(ovf_probes) / sizeof(ovf_probes[0]); i++) {
+                double re = ovf_probes[i][0];
+                double im = ovf_probes[i][1];
+                /* For csin/ccos the overflow axis is imaginary; their value at
+                 * an infinite argument is not the corner under test. */
+                if (k >= 2 && (isinf(re) || isinf(im)))
+                    continue;
+                double _Complex z = CMPLX(re, im);
+                double _Complex ref = ovf_ops[k].ref(z);
+                double _Complex got = fn(z);
+                int bad = !dbl_close(creal(ref), creal(got), 32, 0) ||
+                          !dbl_close(cimag(ref), cimag(got), 32, 0);
+                /* dbl_close treats NaN == NaN as equal; a mathematically zero
+                 * component must be zero, never NaN. */
+                if (creal(ref) == 0.0 && creal(got) != 0.0) bad = 1;
+                if (cimag(ref) == 0.0 && cimag(got) != 0.0) bad = 1;
+                if (bad) {
+                    fprintf(stderr, "RT_BUG complex-ovf:%s(%.17g + %.17gi) ref=(%.17g,%.17g) got=(%.17g,%.17g)\n",
+                            ovf_ops[k].name, re, im, creal(ref), cimag(ref), creal(got), cimag(got));
+                    return 1;
+                }
+            }
+        }
+    }
     /* cabs differential test */
     cabs_fn mc_cabs = (cabs_fn)LOAD(hf, "cabs");
     if (mc_cabs) {

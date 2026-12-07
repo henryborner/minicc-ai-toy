@@ -618,6 +618,14 @@ static void i64_gen_assign(CgGen *g, Node *n)
         i64_gen_bf_assign(g, n);
         return;
     }
+    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
+        n->cast_ty && cc_bitint_wide(n->cast_ty) &&
+        n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+        /* ISO C23 6.5.16.2: the common type is the wide _BitInt, so the
+         * divisor must not be truncated to 64 bits before the division. */
+        cg_bi_gen_narrow_assign(g, n);
+        return;
+    }
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
         /* Keep the destination address in its EBP-relative slot so it

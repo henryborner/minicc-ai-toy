@@ -745,7 +745,15 @@ void cg_fp_gen_assign(CgGen *g, Node *n)
         fp_sub_esp(g, 8);
         fp_fstp_qword_esp(g, 0);        /* force double intermediate */
         if (rt && cc_bitint_wide(rt)) {
-            cg_bi_to_scalar(g, n->rhs, g->cc->ty_double);
+            /* Convert the wide integer to the operation's common type: for a
+             * `float` LHS that is float, so do not round through double first
+             * (avoids a double-rounding step; cf. cg_gen_assign). */
+            Type *rt_conv = (n->cast_ty && cg_fp_type(n->cast_ty))
+                                ? n->cast_ty
+                                : ((lt && lt->kind == TY_FLOAT)
+                                       ? g->cc->ty_float
+                                       : g->cc->ty_double);
+            cg_bi_to_scalar(g, n->rhs, rt_conv);
         } else {
             cg_gen_expr(g, n->rhs);
             if (!cg_fp_type(rt))

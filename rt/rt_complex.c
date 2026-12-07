@@ -145,6 +145,16 @@ static double cx_mul_half_exp(double trig, double ay)
     return (0.5 * trig * half) * half;
 }
 
+/* Multiply an overflowing hyperbolic factor by a trigonometric factor.  Once
+ * sinh/cosh overflow to +-Inf, a mathematically zero component would otherwise
+ * become Inf * 0 = NaN (e.g. csinh(1500 + 0i)); keep the IEEE 754 sign. */
+static double cx_mul_hyper(double hyper, double trig)
+{
+    if (isinf(hyper) && trig == 0.0)
+        return copysign(0.0, hyper < 0.0 ? -trig : trig);
+    return hyper * trig;
+}
+
 static void cx_sinh(double ar, double ai, double *re, double *im);
 static void cx_cosh(double ar, double ai, double *re, double *im);
 
@@ -177,8 +187,8 @@ static void cx_sinh(double ar, double ai, double *re, double *im)
         *im = cx_mul_half_exp(sin(ai), ax);
         return;
     }
-    *re = sinh(ar) * cos(ai);
-    *im = cosh(ar) * sin(ai);
+    *re = cx_mul_hyper(sinh(ar), cos(ai));
+    *im = cx_mul_hyper(cosh(ar), sin(ai));
 }
 
 static void cx_cosh(double ar, double ai, double *re, double *im)
@@ -190,8 +200,8 @@ static void cx_cosh(double ar, double ai, double *re, double *im)
         *im = cx_mul_half_exp(ar < 0.0 ? -sin(ai) : sin(ai), ax);
         return;
     }
-    *re = cosh(ar) * cos(ai);
-    *im = sinh(ar) * sin(ai);
+    *re = cx_mul_hyper(cosh(ar), cos(ai));
+    *im = cx_mul_hyper(sinh(ar), sin(ai));
 }
 
 /* ------------------------------------------------------------------------- */

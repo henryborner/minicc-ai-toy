@@ -1959,6 +1959,14 @@ static void cg_gen_assign(CgGen *g, Node *n)
         cg_gen_bf_assign32(g, n);
         return;
     }
+    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
+        n->cast_ty && cc_bitint_wide(n->cast_ty) &&
+        n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+        /* ISO C23 6.5.16.2: perform `/=` or `%=` in the wide common type
+         * instead of truncating the wide divisor to the LHS width. */
+        cg_bi_gen_narrow_assign(g, n);
+        return;
+    }
     if (cg_fp_type(lt)) {
         cg_fp_gen_assign(g, n);
         return;
