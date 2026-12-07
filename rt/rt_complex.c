@@ -406,8 +406,9 @@ void impl_casinh(double ar, double ai, double *out)
         return;
     }
     if (ar <= 1e-8 && fabs(ai) == 1.0) {
-        out[0] = sqrt(ar);
-        out[1] = copysign(1.57079632679489661923, ai);
+        double s = sqrt(ar);
+        out[0] = s + s * ar / 12.0;
+        out[1] = copysign(1.57079632679489661923 - s, ai);
         return;
     }
     /* clog(z + csqrt(z*z + 1)) */

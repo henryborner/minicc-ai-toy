@@ -164,21 +164,24 @@ void cg_i64_eval_to(CgGen *g, Node *n, Type *target)
     if (n->type && cc_bitint_wide(n->type)) {
         /* Convert a wide `_BitInt` expression to a 64-bit scalar (M10c). */
         cg_bi_to_scalar(g, n, dst);
+        cg_bitint_norm(g, target);
         return;
     }
     if (cg_cx_type(n->type)) {
         /* `_Complex` real part to a scalar `target`. */
         cg_cx_to_scalar(g, n, dst);
+        cg_bitint_norm(g, target);
         return;
     }
     if (cg_i64_type(n->type)) {
         cg_i64_gen_expr(g, n);
-        cg_bitint_norm(g, dst);
+        cg_bitint_norm(g, target);
         return;
     }
     if (cg_fp_type(n->type)) {
         cg_gen_expr(g, n);
         cg_fp_convert(g, dst, n->type);
+        cg_bitint_norm(g, target);
         return;
     }
     cg_gen_expr(g, n);
@@ -188,7 +191,7 @@ void cg_i64_eval_to(CgGen *g, Node *n, Type *target)
     } else {
         emit8(g, 0x99);         /* cdq */
     }
-    cg_bitint_norm(g, dst);
+    cg_bitint_norm(g, target);
 }
 
 /* Materialize any scalar expression as a 64-bit value in EDX:EAX. */
@@ -269,10 +272,24 @@ void cg_i64_gen_compare(CgGen *g, Node *n)
     int false_lab = cg_new_label(g);
     int end_lab = cg_new_label(g);
     Op op = n->op;
+    Type *lt = n && n->lhs ? n->lhs->type : NULL;
+    Type *rt = n && n->rhs ? n->rhs->type : NULL;
+    Type *cmp_ty = uns ? g->cc->ty_ullong : g->cc->ty_llong;
 
-    cg_i64_eval_any(g, n->lhs);
+    if ((!lt || lt->kind != TY_LLONG) && (!rt || rt->kind != TY_LLONG) &&
+        !(lt && lt->kind == TY_ENUM && lt->size == 8) &&
+        !(rt && rt->kind == TY_ENUM && rt->size == 8)) {
+        int lw = (lt && lt->kind == TY_BITINT) ? lt->bitint_width : 0;
+        int rw = (rt && rt->kind == TY_BITINT) ? rt->bitint_width : 0;
+        if (lw > 32 && lw < 64 && lw >= rw)
+            cmp_ty = (lw == rw && rt && rt->is_unsigned) ? rt : lt;
+        else if (rw > 32 && rw < 64)
+            cmp_ty = rt;
+    }
+
+    cg_i64_eval_to(g, n->lhs, cmp_ty);
     i64_push_edx_eax(g);
-    cg_i64_eval_any(g, n->rhs);
+    cg_i64_eval_to(g, n->rhs, cmp_ty);
 
     /* cmp [esp+4], edx : high half of lhs minus high half of rhs. */
     emit8(g, 0x39);
@@ -867,9 +884,12 @@ static void i64_gen_expr_raw(CgGen *g, Node *n)
             cg_i64_gen_compare(g, n);
             return;
         }
-        cg_i64_eval_any(g, n->lhs);
+        cg_i64_eval_to(g, n->lhs, n->type);
         i64_push_edx_eax(g);
-        cg_i64_eval_any(g, n->rhs);
+        if (n->op == OP_SHL || n->op == OP_SHR)
+            cg_i64_eval_any(g, n->rhs);
+        else
+            cg_i64_eval_to(g, n->rhs, n->type);
         i64_binop_stack(g, n->op, n->type, n);
         return;
 
@@ -883,10 +903,10 @@ static void i64_gen_expr_raw(CgGen *g, Node *n)
         cg_gen_expr(g, n->cond);
         cg_test_truth(g, n->cond ? n->cond->type : NULL);
         emit_jcc_label(g, 0x4, else_lab);
-        cg_i64_eval_any(g, n->then);
+        cg_i64_eval_to(g, n->then, n->type);
         emit_jmp_label(g, end_lab);
         cg_place_label(g, else_lab);
-        cg_i64_eval_any(g, n->els);
+        cg_i64_eval_to(g, n->els, n->type);
         cg_place_label(g, end_lab);
         return;
     }
@@ -895,7 +915,7 @@ static void i64_gen_expr_raw(CgGen *g, Node *n)
         cg_gen_expr(g, n->lhs);
         if (n->lhs && n->lhs->type && cg_fp_type(n->lhs->type))
             cg_fp_discard(g, n->lhs->type);
-        cg_i64_eval_any(g, n->rhs);
+        cg_i64_eval_to(g, n->rhs, n->type);
         return;
 
     case ND_CALL:
@@ -903,15 +923,7 @@ static void i64_gen_expr_raw(CgGen *g, Node *n)
         return;
 
     case ND_CAST:
-        if (n->lhs && cg_fp_type(n->lhs->type)) {
-            /* Explicit (unsigned) long long cast from float/double: honour the
-             * target signedness instead of the generic signed i64 fallback. */
-            cg_gen_expr(g, n->lhs);
-            cg_fp_convert(g, n->cast_ty ? n->cast_ty : n->type,
-                          n->lhs->type);
-            return;
-        }
-        cg_i64_eval_any(g, n->lhs);
+        cg_i64_eval_to(g, n->lhs, n->cast_ty ? n->cast_ty : n->type);
         return;
 
     default:
