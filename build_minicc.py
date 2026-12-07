@@ -1021,6 +1021,116 @@ def build_host(force: bool = False) -> Path:
     return exe
 
 
+def _compiler_supports_san(cc: str, san_flags: list[str]) -> bool:
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="minicc-sanprobe-"))
+    try:
+        src = tmp / "p.c"
+        out = tmp / ("p" + EXE_SUFFIX)
+        if any("fuzzer" in f for f in san_flags):
+            src.write_text(
+                "#include <stdint.h>\n#include <stddef.h>\n"
+                "int LLVMFuzzerTestOneInput(const uint8_t *d, size_t s)"
+                "{ (void)d; (void)s; return 0; }\n",
+                encoding="ascii",
+            )
+        else:
+            src.write_text("int main(void) { return 0; }\n", encoding="ascii")
+        res = subprocess.run(
+            [cc, *san_flags, str(src), "-o", str(out)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return res.returncode == 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_host_san_build() -> Path:
+    """Build ASan+UBSan-instrumented host compiler (build/minicc_host_san)."""
+    if runtime_is_stale():
+        print("[minicc] runtime blob/rt_embed.h stale or missing; rebuilding")
+        build_runtime()
+    BUILD.mkdir(parents=True, exist_ok=True)
+    san_flags = [
+        "-O1", "-g", "-fno-omit-frame-pointer",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+    ]
+    cc = None
+    for cand in ("clang", "gcc-14", "gcc"):
+        p = shutil.which(cand)
+        if p and _compiler_supports_san(p, san_flags):
+            cc = p
+            break
+    if not cc:
+        raise SystemExit("[minicc] no compiler with ASan+UBSan runtime found")
+
+    sources = compiler_sources()
+    exe = BUILD / ("minicc_host_san" + EXE_SUFFIX)
+    obj_dir = BUILD / "host_san_objs"
+    if obj_dir.exists():
+        shutil.rmtree(obj_dir)
+    obj_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[minicc] host-san ({Path(cc).name}) compile: {len(sources)} file(s)")
+    objects: list[str] = []
+    for src in sources:
+        obj = obj_dir / f"{src.stem}.o"
+        run([cc, *HOST_CFLAGS, *san_flags, f"-I{SRC}", "-c", str(src),
+             "-o", str(obj)])
+        objects.append(str(obj))
+    run([cc, *HOST_CFLAGS, *san_flags, *objects, "-o", str(exe)])
+    print(f"[minicc] {exe.name}: {exe.stat().st_size} bytes")
+    return exe
+
+
+def run_fuzz_target_build() -> Path:
+    """Build libFuzzer + ASan + UBSan coverage-guided compiler fuzzer."""
+    if runtime_is_stale():
+        print("[minicc] runtime blob/rt_embed.h stale or missing; rebuilding")
+        build_runtime()
+    BUILD.mkdir(parents=True, exist_ok=True)
+    clang = find_tool(["clang"], CLANG_PATHS)
+    fuzz_flags = [
+        "-O1", "-g", "-fno-omit-frame-pointer",
+        "-fsanitize=fuzzer,address,undefined", "-fno-sanitize-recover=all",
+    ]
+    if not _compiler_supports_san(clang, fuzz_flags):
+        raise SystemExit(
+            "[minicc] clang libFuzzer runtime missing (install libclang-rt-18-dev)"
+        )
+    target_src = ROOT / "tools" / "fuzz_minicc_target.c"
+    if not target_src.is_file():
+        raise SystemExit(f"[minicc] missing fuzzer harness: {target_src}")
+    sources = [SRC / name for name in FRONTEND_SOURCES]
+    exe = BUILD / ("minicc_fuzz" + EXE_SUFFIX)
+    obj_dir = BUILD / "fuzz_objs"
+    if obj_dir.exists():
+        shutil.rmtree(obj_dir)
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    # Compile library sources with fuzzer-no-link so main/driver links cleanly.
+    lib_flags = [
+        "-O1", "-g", "-fno-omit-frame-pointer",
+        "-fsanitize=fuzzer-no-link,address,undefined",
+        "-fno-sanitize-recover=all",
+    ]
+    print(f"[minicc] libFuzzer build: {len(sources) + 1} source file(s)")
+    objects: list[str] = []
+    for src in sources:
+        obj = obj_dir / f"{src.stem}.o"
+        run([clang, *HOST_CFLAGS, *lib_flags, f"-I{SRC}", "-c", str(src),
+             "-o", str(obj)])
+        objects.append(str(obj))
+    tgt_obj = obj_dir / "fuzz_minicc_target.o"
+    run([clang, *HOST_CFLAGS, *lib_flags, f"-I{SRC}", "-c", str(target_src),
+         "-o", str(tgt_obj)])
+    objects.append(str(tgt_obj))
+    run([clang, *HOST_CFLAGS, *fuzz_flags, *objects, "-o", str(exe)])
+    print(f"[minicc] {exe.name}: {exe.stat().st_size} bytes")
+    return exe
+
+
 def run_frontend_tests() -> int:
     """Milestone M3: dual-compiler warning gate + host frontend test suite."""
     clang = find_tool(["clang"], CLANG_PATHS)
@@ -1094,6 +1204,10 @@ def main() -> int:
                         help="dual-compiler M3 frontend checks and host test suite")
     parser.add_argument("--host", action="store_true",
                         help="build build/minicc_host.exe (M4)")
+    parser.add_argument("--host-san", action="store_true",
+                        help="build ASan+UBSan build/minicc_host_san for fuzzing")
+    parser.add_argument("--fuzz-target", action="store_true",
+                        help="build libFuzzer+ASan+UBSan build/minicc_fuzz")
     parser.add_argument("--cc", action="store_true",
                         help="cross-compile the in-guest compiler (M5)")
     parser.add_argument("--stage", action="store_true",
@@ -1113,6 +1227,14 @@ def main() -> int:
 
     if args.host:
         build_host(force=True)
+        return 0
+
+    if args.host_san:
+        run_host_san_build()
+        return 0
+
+    if args.fuzz_target:
+        run_fuzz_target_build()
         return 0
 
     if args.cc or args.stage:

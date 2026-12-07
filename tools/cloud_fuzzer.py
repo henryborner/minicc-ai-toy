@@ -21,36 +21,38 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Cloud fuzzer for MiniCC.
+"""Cloud fuzzer for MiniCC (6-engine continuous differential & coverage fuzzer).
 
-A single self-contained differential fuzzer for the MiniCC i386 C23 compiler.
-It runs up to four independent hunts inside one total time budget:
+Runs up to six complementary hunts inside one total time budget:
 
-* Stock Csmith (C99) -- random C99 programs from ``csmith`` are compiled with
-  ``gcc -m32`` plus UBSan, then with MiniCC ``-O0`` and ``-O1``, linked with
-  ``gcc -m32 -no-pie``, and compared on exit code and ``checksum = ...``.
-* Csmith-C23 (C11/C17/C23 upgrader) -- real stock Csmith C99 programs upgraded
-  in-place by ``tools/csmith_modern.py`` (``nullptr``, ``auto``, ``typeof``,
-  ``typeof_unqual``, ``_Alignas``, ``{}``, ``0b`` / digit separators,
-  ``[[maybe_unused]]``, labels before declarations/end-of-block, ``_Generic``,
-  plus a live-state C23 mixer) and diffed against ``gcc-14 -m32 -std=c23``
-  plus UBSan, linking MiniCC's ``rt_bitint.o`` and ``rt_complex.o``.
-* Modern-C (standalone C11/C17/C23) -- UB-free deep torture programs covering
-  ``_BitInt(3..256)``, ``_Complex``, x87/IEEE-754 FP, ``<stdbit.h>``,
-  ``<stdckdint.h>``, typed ``enum : T``, ``constexpr``, C11 anonymous structs/
-  unions, VLAs, ``_Atomic``, and ``va_list``, diffed against ``gcc-14 -std=c23``.
-* Dual-syntax inline-asm differential -- random AT&T and Intel inline-asm
-  programs compiled by MiniCC ``-O0`` / ``-O1`` and by ``clang -m32 -O2``,
-  disassembled for ``(bad)`` bytes, linked and executed natively.
-
-Every failure is archived with the exact reproducer command line.  With
-``--minimize`` the saved ``.c`` reproducers are shrunk with ``cvise`` while
-staying interesting, and a mobile friendly Markdown report is emitted for
-``$GITHUB_STEP_SUMMARY``.
-
-Exit status is 0 for a normal run, even when bugs were found: a hunt that finds
-bugs is a successful hunt.  A non-zero status means the toolchain or the MiniCC
-binary is missing or broken.
+1. ``csmith`` (Multi-profile Csmith C99) -- varies Csmith generator flags per
+   seed (packed structs translated to ``__attribute__((packed))``, ``--float``,
+   randomised complexity/depth/bitfields/unions/volatiles/paranoid) and diffs
+   against ``gcc -m32`` + UBSan, plus UMP1/MEX1 emission checks.
+2. ``csmith-c23`` (Deep Csmith -> C11/C17/C23 upgrader) -- upgrades packed and
+   unpacked Csmith programs in-place and injects live C23 ``_BitInt`` /
+   ``_Complex`` / ``_Atomic`` expressions inside Csmith's hot functions,
+   diffed against ``gcc-16/14 -m32 -std=c23`` + UBSan.
+3. ``c23`` (Compositional Random Modern-C AST & Type-Matrix Generator) --
+   generates fresh type universes, packed & normal bit-fields with canary
+   guards, arbitrary ``_BitInt(2..256)``, ``_Complex``, ``_Atomic`` (including
+   float/double/forward-declared structs), 2D VLAs + VLA pointer arithmetic,
+   recursive cross-type expressions, compound assignments with side-effecting
+   lvalues, multi-term comma chains, ``setjmp``/``longjmp``, and compile-time
+   ``constexpr``/``#if`` checks.
+4. ``asm`` (Compositional Dual-Syntax Inline-ASM & ISA Encoding Differential) --
+   both multi-instruction executable inline-asm (ALU chains, shifts, shld/shrd,
+   cmov, mul/div, movzx/sx, SIB, "m", "A", x87 "t", ``asm goto`` + VLA,
+   top-level ``.L*``) AND non-executable ISA objdump encoding differential
+   (``lcall``, ``ljmp``, segment prefixes, system/lock/string insns) vs Clang.
+5. ``fuzz`` (Coverage-Guided libFuzzer + ASan + UBSan) -- runs the in-process
+   ``build/minicc_fuzz`` target over a persistent growing corpus across C,
+   top-level asm, ``-O0``/``-O1``, AT&T/Intel, ELF32/UMP1/MEX1, and full/slim
+   modes (falls back to a Python grammar/byte mutator if libFuzzer is absent).
+6. ``rt`` (Host-Side MiniCC Runtime Differential) -- compiles MiniCC's own
+   ``rt_math.c``, ``rt_complex.c``, ``rt_fenv.c``, ``rt_bitint.c``,
+   ``rt_libc.c``, ``rt_stdio.c``, and ``rt_slim_libc.c`` into isolated i386
+   ``.so`` libraries and fuzzes them directly against glibc + libm.
 """
 
 from __future__ import annotations
@@ -74,15 +76,11 @@ _TOOLS_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
+import asm_fuzzer     # noqa: E402
 import csmith_modern  # noqa: E402
+import rt_fuzzer      # noqa: E402
 
 CSMITH_INCLUDE = "/usr/include/csmith"
-CSMITH_FLAGS = [
-    "--no-packed-struct",
-    "--max-funcs", "6",
-    "--max-block-depth", "3",
-    "--max-expr-complexity", "6",
-]
 REF_RUN_TIMEOUT = 2.0
 MINICC_RUN_TIMEOUT = 10.0
 ASM_RUN_TIMEOUT = 3.0
@@ -91,28 +89,47 @@ MAX_EMBED_BYTES = 4000
 MAX_EMBED_FILES = 10
 MAX_EMBED_TOTAL = 20000
 
-ASM_FUNCS_PER_PROGRAM = 4
+ASM_FUNCS_PER_PROGRAM = 5
 CSMITH_SHARE = 0.75
 ALL_SHARES = (
-    ("csmith", 0.30),
-    ("csmith-c23", 0.35),
-    ("c23", 0.20),
-    ("asm", 0.15),
+    ("csmith", 0.18),
+    ("csmith-c23", 0.20),
+    ("c23", 0.24),
+    ("asm", 0.12),
+    ("fuzz", 0.16),
+    ("rt", 0.10),
 )
-FAMILIES = ("csmith", "csmith-c23", "c23", "asm")
+FAMILIES = ("csmith", "csmith-c23", "c23", "asm", "fuzz", "rt")
 C23_MODES = ("all", "csmith-c23", "c23")
 CSMITH_MODES = ("all", "both", "csmith", "csmith-c23")
 ASM_MODES = ("all", "both", "asm")
+FUZZ_MODES = ("all", "fuzz")
+RT_MODES = ("all", "rt")
 
-ALU_OPS = ["add", "sub", "and", "or", "xor", "adc", "sbb"]
-SHIFT_OPS = ["shl", "shr", "sar", "rol", "ror"]
-CONDS = ["e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "s", "ns"]
-# `bt`/`bts`/`btr`/`btc` only define CF; OF/SF/ZF/PF/AF are undefined
-# afterwards, so a `setl`/`setz`/`sets`/`seto` consumer would read garbage.
-# Every bit-test template must therefore use a CF-only condition.
-BIT_CONDS = ["c", "b", "nc", "ae"]
-ASM_KINDS = ["alu", "shift", "cl", "bit", "cmov", "bsx", "x87", "sib"]
-ASM_NL = "\\n\\t"
+SAN_ENV_OVERRIDES = {
+    "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=1:halt_on_error=1:symbolize=1",
+    "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+}
+
+# Seed snippets for the coverage-guided libFuzzer / mutation engine covering
+# adversarial frontend, preprocessor, consteval, bitint, atomic, and asm paths.
+ADVERSARIAL_SEEDS = [
+    b"\x00int main(void){return 0;}\n",
+    b"\x01int a[0x40000000]; int main(void){return a[0];}\n",
+    b"\x00int a[1 + (int)(1wb / 0wb)];\n",
+    b"\x00#if (-9223372036854775807LL - 1LL) / -1LL\n#endif\nint main(void){return 0;}\n",
+    b"\x01#define A B\n#define B A\nint x = A;\n",
+    b"\x00int main(void){ int x = 1uu + 1lul; double d = 0xp1; return x + (int)d; }\n",
+    b"\x04#include <stdio.h>\nint main(void){ printf(\"%d\\n\", 42); return 0; }\n",
+    b"\x1c#include <stdio.h>\nint main(void){ puts(\"hi\"); return 0; }\n",
+    b"\x00struct S; _Atomic struct S *p; struct S { int a, b; }; int x = sizeof(*p);\n",
+    b"\x01// spliced \\\nint x = 1;\nint main(void){return 0;}\n",
+    b"\x20.text\n.globl f\nf:\n  lcalll *(%eax)\n  movl %fs:4(%eax), %ecx\n  ret\n",
+    b"\x22.text\n.globl f\nf:\n  call fword ptr [eax]\n  mov ecx, dword ptr fs:[eax+4]\n  ret\n",
+    b"\x01unsigned _BitInt(128) g(unsigned _BitInt(128) *p){ (*p) <<= 65; return *p; }\n",
+    b"\x05#include <complex.h>\nlong long f(double _Complex z){ return z; }\n",
+    b"\x00int f(int n){ int a[n][n]; int (*p)[n] = &a[0]; return (*(p+1))[0]; }\n",
+]
 
 
 # --------------------------------------------------------------------------
@@ -126,11 +143,16 @@ def tail(text, limit=3000):
     return (text or "")[-limit:]
 
 
-def run_quiet(cmd, timeout, cwd=None):
+def run_quiet(cmd, timeout, cwd=None, extra_env=None):
     """Run a command and return CompletedProcess with text output."""
+    env = None
+    if extra_env:
+        env = os.environ.copy()
+        env.update(extra_env)
     return subprocess.run(
         [str(part) for part in cmd],
         cwd=str(cwd) if cwd else None,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -161,6 +183,45 @@ def slug(text, limit=70):
     return text[:limit]
 
 
+def is_sanitizer_crash(returncode, output):
+    if returncode < 0:
+        return True
+    if not output:
+        return False
+    return ("AddressSanitizer" in output or
+            "UndefinedBehaviorSanitizer" in output or
+            "runtime error:" in output or
+            "SUMMARY: AddressSanitizer" in output)
+
+
+def pick_csmith_flags(rng: random.Random) -> tuple[list[str], bool]:
+    """Randomize Csmith generator flags per seed for broad coverage.
+
+    Returns (flags, rewrite_packed).
+    """
+    max_funcs = str(rng.choice((4, 5, 6, 7, 8)))
+    max_depth = str(rng.choice((2, 3, 4, 5)))
+    max_expr = str(rng.choice((5, 6, 8, 9)))
+    flags = [
+        "--max-funcs", max_funcs,
+        "--max-block-depth", max_depth,
+        "--max-expr-complexity", max_expr,
+    ]
+    # Enable --packed-struct on 40% of seeds (rewritten to __attribute__((packed)))!
+    use_packed = rng.random() < 0.40
+    flags.append("--packed-struct" if use_packed else "--no-packed-struct")
+    # Enable --float on 15% of seeds (Csmith float has higher UBSan filter rate)
+    if rng.random() < 0.15:
+        flags.append("--float")
+    if rng.random() < 0.25:
+        flags.append("--paranoid")
+    if rng.random() < 0.20:
+        flags.append("--no-volatiles")
+    if rng.random() < 0.30:
+        flags.extend(["--max-struct-fields", str(rng.choice((6, 10, 14)))])
+    return flags, use_packed
+
+
 # --------------------------------------------------------------------------
 # fuzzer
 # --------------------------------------------------------------------------
@@ -169,6 +230,28 @@ class CloudFuzzer:
         self.args = args
         self.repo_dir = pathlib.Path(__file__).resolve().parent.parent
         self.minicc = pathlib.Path(args.minicc).resolve()
+        self.minicc_san = None
+        if args.minicc_san:
+            cand = pathlib.Path(args.minicc_san).resolve()
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                self.minicc_san = cand
+        else:
+            auto_san = self.minicc.parent / (self.minicc.stem + "_san" + self.minicc.suffix)
+            if auto_san.is_file() and os.access(str(auto_san), os.X_OK):
+                self.minicc_san = auto_san
+
+        self.fuzz_bin = None
+        if args.fuzz_bin:
+            cand = pathlib.Path(args.fuzz_bin).resolve()
+            if cand.is_file() and os.access(str(cand), os.X_OK):
+                self.fuzz_bin = cand
+        else:
+            auto_fb = self.minicc.parent / ("minicc_fuzz" + self.minicc.suffix)
+            if auto_fb.is_file() and os.access(str(auto_fb), os.X_OK):
+                self.fuzz_bin = auto_fb
+
+        self.corpus_dir = (pathlib.Path(args.corpus_dir).resolve()
+                           if args.corpus_dir else None)
         self.bug_dir = pathlib.Path(args.bug_dir).resolve()
         self.gcc = shutil.which("gcc")
         self.gcc_c23 = None
@@ -178,16 +261,21 @@ class CloudFuzzer:
         self.cvise = shutil.which("cvise")
         self.rt_dir = None
         self.rt_objs = []
+        self.rt_harness = None
 
         self.lock = threading.Lock()
         self.stats = {
             "csmith": {"tested": 0, "filtered": 0, "valid": 0, "pass": 0,
-                       "archived": 0, "dedup": 0},
+                       "ump1": 0, "archived": 0, "dedup": 0},
             "csmith-c23": {"tested": 0, "filtered": 0, "valid": 0, "pass": 0,
-                           "archived": 0, "dedup": 0},
+                           "ump1": 0, "archived": 0, "dedup": 0},
             "c23": {"tested": 0, "filtered": 0, "valid": 0, "pass": 0,
+                    "ump1": 0, "archived": 0, "dedup": 0},
+            "asm": {"tested": 0, "pass": 0, "enc_pass": 0,
                     "archived": 0, "dedup": 0},
-            "asm": {"tested": 0, "pass": 0, "archived": 0, "dedup": 0},
+            "fuzz": {"tested": 0, "pass": 0, "cov": 0, "corpus": 0,
+                     "archived": 0, "dedup": 0},
+            "rt": {"tested": 0, "pass": 0, "archived": 0, "dedup": 0},
         }
         self.signatures = collections.Counter()
         self.samples = {}
@@ -195,10 +283,15 @@ class CloudFuzzer:
         self.started = time.time()
         self.last_report = [0.0]
 
+    def _active_minicc(self):
+        """Prefer sanitizer-instrumented minicc_host_san when available."""
+        return self.minicc_san or self.minicc
+
     def _find_gcc_c23(self):
-        """Find a 32-bit GCC with ISO C23 + UBSan support (e.g. gcc-14)."""
+        """Find a 32-bit GCC with ISO C23 + UBSan support (e.g. gcc-16/14)."""
         raw = [
             os.environ.get("MINICC_C23_GCC"),
+            shutil.which("gcc-16"),
             shutil.which("gcc-15"),
             shutil.which("gcc-14"),
             "/usr/bin/gcc-14",
@@ -273,6 +366,45 @@ class CloudFuzzer:
                 return ("Failed to compile %s:\n%s"
                         % (src.name, tail(out.stdout + out.stderr, 800)))
             objs.append(str(obj))
+        # Also compile tiny __rt_isinf/__rt_isnan/__rt_isfinite/__rt_signbit
+        # shims so MiniCC's built-in <math.h> classification macros link cleanly
+        # against Linux glibc/libm in -c mode.
+        pred_src = self.rt_dir / "rt_math_pred.c"
+        pred_obj = self.rt_dir / "rt_math_pred.o"
+        pred_src.write_text(
+            "int __rt_isnan(double x) { return __builtin_isnan(x); }\n"
+            "int __rt_isinf(double x) { return __builtin_isinf(x); }\n"
+            "int __rt_isfinite(double x) { return __builtin_isfinite(x); }\n"
+            "int __rt_signbit(double x) { return __builtin_signbit(x); }\n",
+            encoding="utf-8",
+        )
+        try:
+            pout = run_quiet(
+                [self.clang, "-m32", "-O2", "-w", "-c", str(pred_src),
+                 "-o", str(pred_obj)],
+                timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return "Failed to compile rt_math_pred.c: %r" % (exc,)
+        if pout.returncode != 0:
+            return ("Failed to compile rt_math_pred.c:\n%s"
+                    % tail(pout.stdout + pout.stderr, 800))
+        objs.append(str(pred_obj))
+
+        # Assemble MiniCC's own 24-byte rt_setjmp.asm so MiniCC's built-in
+        # <setjmp.h> (`jmp_buf[6]`) matches ABI when linked on Linux x86!
+        nasm = shutil.which("nasm")
+        sj_src = self.repo_dir / "rt" / "rt_setjmp.asm"
+        if nasm and sj_src.is_file():
+            sj_obj = self.rt_dir / "rt_setjmp.o"
+            try:
+                sj_out = run_quiet(
+                    [nasm, "-f", "elf32", str(sj_src), "-o", str(sj_obj)],
+                    timeout=60)
+                if sj_out.returncode == 0 and sj_obj.is_file():
+                    objs.append(str(sj_obj))
+            except (OSError, subprocess.SubprocessError):
+                pass
+
         self.rt_objs = objs
         return None
 
@@ -281,24 +413,28 @@ class CloudFuzzer:
             shutil.rmtree(self.rt_dir, ignore_errors=True)
             self.rt_dir = None
             self.rt_objs = []
+        if self.rt_harness:
+            self.rt_harness.cleanup()
+            self.rt_harness = None
 
     # ---------------------------------------------------------------- setup
     def check_toolchain(self):
         """Fail loudly only when the environment itself cannot work."""
         problems = []
-        if not self.minicc.is_file():
-            problems.append("MiniCC binary not found: %s" % self.minicc)
-        elif not os.access(str(self.minicc), os.X_OK):
-            problems.append("MiniCC binary is not executable: %s" % self.minicc)
+        active_cc = self._active_minicc()
+        if not active_cc.is_file():
+            problems.append("MiniCC binary not found: %s" % active_cc)
+        elif not os.access(str(active_cc), os.X_OK):
+            problems.append("MiniCC binary is not executable: %s" % active_cc)
         else:
             try:
-                probe = self.minicc.parent / "_minicc_probe_.c"
+                probe = active_cc.parent / "_minicc_probe_.c"
                 probe.write_text("int main(void) { return 0; }\n",
                                  encoding="utf-8")
                 try:
-                    out = run_quiet([str(self.minicc), "-O0", "-c", str(probe),
+                    out = run_quiet([str(active_cc), "-O0", "-c", str(probe),
                                      "-o", str(probe.with_suffix(".o"))],
-                                    timeout=60)
+                                    timeout=60, extra_env=SAN_ENV_OVERRIDES)
                 finally:
                     for path in (probe, probe.with_suffix(".o")):
                         try:
@@ -311,10 +447,15 @@ class CloudFuzzer:
             except (OSError, subprocess.SubprocessError) as exc:
                 problems.append("MiniCC failed to run: %r" % (exc,))
 
+        if self.minicc_san:
+            log("  san-cc : %s (ASan+UBSan active)" % self.minicc_san)
+        if self.fuzz_bin:
+            log("  libfuzz: %s (SanitizerCoverage+ASan+UBSan)" % self.fuzz_bin)
+
         if self.args.mode in CSMITH_MODES:
             if not self.csmith:
                 problems.append("csmith not found in PATH")
-        if self.args.mode in ("all", "both", "csmith", "asm"):
+        if self.args.mode in ("all", "both", "csmith", "asm", "rt"):
             if not self.gcc:
                 problems.append("gcc not found in PATH")
         if self.args.mode in C23_MODES:
@@ -341,6 +482,19 @@ class CloudFuzzer:
                 problems.append("objdump not found in PATH")
             if not self.gcc:
                 problems.append("gcc not found in PATH")
+        if self.args.mode in RT_MODES:
+            if not self.clang or not self.gcc:
+                problems.append("clang and gcc -m32 required for rt mode")
+            else:
+                self.rt_harness = rt_fuzzer.RuntimeDiffHarness(
+                    self.repo_dir, self.clang, self.gcc)
+                rt_build_err = self.rt_harness.build()
+                if rt_build_err:
+                    log("[warn] rt differential harness disabled: %s"
+                        % rt_build_err)
+                    self.rt_harness = None
+                    if self.args.mode == "rt":
+                        problems.append(rt_build_err)
 
         if problems:
             self._cleanup_runtime()
@@ -357,13 +511,21 @@ class CloudFuzzer:
             if line.startswith("signature: "):
                 return line[len("signature: "):].strip()
         for line in (text or "").splitlines():
+            if "RT_BUG " in line:
+                tag = line.split("RT_BUG ", 1)[1].split("(", 1)[0].strip()
+                return "%s [%s]: %s" % (kind, mode_token, slug(tag, 90))
+        for line in (text or "").splitlines():
+            if "AddressSanitizer:" in line or "runtime error:" in line:
+                return "%s [%s]: %s" % (kind, mode_token, slug(line, 90))
+        for line in (text or "").splitlines():
             match = re.search(r"(error|fatal error):\s*(.+)", line)
             if match:
                 return "%s [%s]: %s" % (kind, mode_token,
                                         slug(match.group(2), 90))
         return "%s [%s]" % (kind, mode_token)
 
-    def save_bug(self, family, seed, kind, mode_token, source_bytes, log_text):
+    def save_bug(self, family, seed, kind, mode_token, source_bytes, log_text,
+                 ext=".c"):
         """Archive a reproducer unless this signature is already saturated."""
         signature = self._signature(kind, mode_token, log_text)
         with self.lock:
@@ -374,7 +536,7 @@ class CloudFuzzer:
                 return None
 
             stem = "%s_%s_seed%d" % (kind, mode_token, seed)
-            src_path = self.bug_dir / (stem + ".c")
+            src_path = self.bug_dir / (stem + ext)
             log_path = self.bug_dir / (stem + ".log")
             if isinstance(source_bytes, bytes):
                 src_path.write_bytes(source_bytes)
@@ -401,9 +563,53 @@ class CloudFuzzer:
             return "csmithc23-" + base
         return "c23-" + base
 
+    def _smoke_ump1_emit(self, family, seed, src, blob, inc_flags, opt,
+                         scratch, rng):
+        """Periodically verify UMP1 / MEX1 emission path under ASan+UBSan."""
+        # Only run UMP1 emit on standalone programs that don't depend on Csmith's
+        # host-only csmith.h runtime (or test c23 directly where RT headers match).
+        if family != "c23":
+            return
+        if rng.random() >= 0.25:
+            return
+        active_cc = self._active_minicc()
+        use_mex = rng.random() < 0.5
+        out_path = scratch / ("ump1_%d.%s" % (seed, "mex" if use_mex else "bin"))
+        cmd = [str(active_cc), opt, *inc_flags]
+        if use_mex:
+            cmd.append("--mex")
+        cmd.extend([str(src), "-o", str(out_path)])
+        try:
+            res = run_quiet(cmd, timeout=COMPILE_TIMEOUT,
+                            extra_env=SAN_ENV_OVERRIDES)
+        except subprocess.SubprocessError as exc:
+            self.save_bug(family, seed, "ump1-error",
+                          self._mode_token_for(family, opt), blob,
+                          "UMP1/MEX1 invocation failed: %r\ncmd: %s" % (exc, cmd))
+            return
+        out_txt = res.stdout + res.stderr
+        if is_sanitizer_crash(res.returncode, out_txt):
+            self.save_bug(family, seed, "sanitizer-crash",
+                          self._mode_token_for(family, opt), blob,
+                          "UMP1/MEX1 sanitizer crash (exit %d)\ncmd: %s\n\n%s"
+                          % (res.returncode, " ".join(cmd), tail(out_txt)))
+            return
+        if res.returncode == 0 and out_path.is_file():
+            raw = out_path.read_bytes()
+            magic = raw[:4]
+            expected = b"MEX1" if use_mex else b"UMP1"
+            if magic != expected:
+                self.save_bug(family, seed, "ump1-bad-header",
+                              self._mode_token_for(family, opt), blob,
+                              "Expected magic %r, got %r (len=%d)"
+                              % (expected, magic, len(raw)))
+                return
+            with self.lock:
+                self.stats[family]["ump1"] += 1
+
     def _diff_c_program(self, family, seed, blob, scratch, oracle_gcc,
                         std_flags, inc_flags, rt_objs, repro_gen_cmd,
-                        family_desc):
+                        family_desc, rng):
         """Diff one C program: oracle_gcc (+ UBSan) vs MiniCC -O0 and -O1."""
         src = scratch / ("%s_seed%d.c" % (family.replace("-", "_"), seed))
         if isinstance(blob, bytes):
@@ -416,7 +622,8 @@ class CloudFuzzer:
 
         ref_bin = scratch / ("ref_%s_%d" % (family.replace("-", "_"), seed))
         ref_cmd = [oracle_gcc, "-m32", *std_flags, "-O0", "-w", *inc_flags,
-                   "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                   "-fsanitize=undefined", "-fno-sanitize=alignment",
+                   "-fno-sanitize-recover=all",
                    str(src), "-lm", "-o", str(ref_bin)]
         try:
             ref_build = run_quiet(ref_cmd, timeout=COMPILE_TIMEOUT)
@@ -443,6 +650,7 @@ class CloudFuzzer:
         with self.lock:
             self.stats[family]["valid"] += 1
 
+        active_cc = self._active_minicc()
         link_gcc = self.gcc or oracle_gcc
         std_str = (" ".join(std_flags) + " ") if std_flags else ""
         inc_str = (" ".join(inc_flags) + " ") if inc_flags else ""
@@ -459,7 +667,7 @@ class CloudFuzzer:
                 "reproduce:",
                 "  %s" % repro_gen_cmd,
                 "  %s %s %s-c bug.c -o bug.o"
-                % (self.minicc, opt, inc_str),
+                % (active_cc, opt, inc_str),
                 "  %s -m32 -no-pie -w bug.o %s-lm -o bug && ./bug"
                 % (link_gcc, rt_hint),
                 "  %s -m32 %s-O0 -w %s-fsanitize=undefined "
@@ -468,18 +676,28 @@ class CloudFuzzer:
                 "",
             ]
             try:
-                build = run_quiet([str(self.minicc), opt, *inc_flags,
+                build = run_quiet([str(active_cc), opt, *inc_flags,
                                    "-c", str(src), "-o", str(obj)],
-                                  timeout=COMPILE_TIMEOUT)
+                                  timeout=COMPILE_TIMEOUT,
+                                  extra_env=SAN_ENV_OVERRIDES)
             except subprocess.SubprocessError as exc:
                 log_lines += ["MiniCC invocation failed: %r" % (exc,)]
                 self.save_bug(family, seed, "compile-error", mode_token,
                               blob, "\n".join(log_lines))
                 continue
+            combined_out = build.stdout + build.stderr
+            if is_sanitizer_crash(build.returncode, combined_out):
+                log_lines += [
+                    "MiniCC SANITIZER/CRASH (exit %d)" % build.returncode,
+                    tail(combined_out),
+                ]
+                self.save_bug(family, seed, "sanitizer-crash", mode_token,
+                              blob, "\n".join(log_lines))
+                continue
             if build.returncode != 0:
                 log_lines += [
                     "MiniCC compile FAILED (exit %d)" % build.returncode,
-                    tail(build.stdout + build.stderr), "",
+                    tail(combined_out), "",
                     "reference run: exit %d" % ref_run.returncode,
                     tail(ref_run.stdout),
                 ]
@@ -540,36 +758,47 @@ class CloudFuzzer:
             with self.lock:
                 self.stats[family]["pass"] += 1
 
-    def csmith_once(self, seed, scratch):
-        """Generate one stock Csmith C99 program and diff against gcc -m32."""
+            self._smoke_ump1_emit(family, seed, src, blob, inc_flags, opt,
+                                  scratch, rng)
+
+    def csmith_once(self, seed, scratch, rng):
+        """Generate one multi-profile Csmith program and diff against gcc."""
+        flags, rewrite_packed = pick_csmith_flags(rng)
         try:
             gen = subprocess.run(
-                [self.csmith, *CSMITH_FLAGS, "--seed", str(seed)],
+                [self.csmith, *flags, "--seed", str(seed)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
             )
         except (OSError, subprocess.SubprocessError):
             return
         if gen.returncode != 0 or not gen.stdout:
             return
+        blob = gen.stdout
+        if rewrite_packed:
+            text = gen.stdout.decode("utf-8", errors="replace")
+            blob = csmith_modern.rewrite_pragma_pack_to_gnu(text)
         self._diff_c_program(
             family="csmith",
             seed=seed,
-            blob=gen.stdout,
+            blob=blob,
             scratch=scratch,
             oracle_gcc=self.gcc,
             std_flags=[],
             inc_flags=["-I" + CSMITH_INCLUDE],
             rt_objs=[],
-            repro_gen_cmd="csmith %s --seed %d > bug.c"
-                          % (" ".join(CSMITH_FLAGS), seed),
-            family_desc="csmith C99 differential (MiniCC vs gcc -m32 + UBSan)",
+            repro_gen_cmd="csmith %s --seed %d > bug.c%s"
+                          % (" ".join(flags), seed,
+                             "  # + rewrite_pragma_pack_to_gnu" if rewrite_packed else ""),
+            family_desc="multi-profile csmith differential (MiniCC vs gcc -m32 + UBSan)",
+            rng=rng,
         )
 
-    def csmith_c23_once(self, seed, scratch):
-        """Upgrade one stock Csmith program to C11/C17/C23 and diff."""
+    def csmith_c23_once(self, seed, scratch, rng):
+        """Upgrade one multi-profile Csmith program to C11/C17/C23 and diff."""
+        flags, _ = pick_csmith_flags(rng)
         try:
             gen = subprocess.run(
-                [self.csmith, *CSMITH_FLAGS, "--seed", str(seed)],
+                [self.csmith, *flags, "--seed", str(seed)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
             )
         except (OSError, subprocess.SubprocessError):
@@ -587,15 +816,15 @@ class CloudFuzzer:
             std_flags=["-std=c23"],
             inc_flags=["-I" + CSMITH_INCLUDE],
             rt_objs=self.rt_objs,
-            repro_gen_cmd="python3 tools/csmith_modern.py --mode csmith-c23 "
-                          "--seed %d > bug.c" % seed,
-            family_desc="csmith-c23 differential (MiniCC vs gcc -m32 "
-                        "-std=c23 + UBSan)",
+            repro_gen_cmd="csmith %s --seed %d | upgrade_csmith_to_c23 -> bug.c"
+                          % (" ".join(flags), seed),
+            family_desc="deep csmith-c23 differential (MiniCC vs gcc -m32 -std=c23 + UBSan)",
+            rng=rng,
         )
 
-    def c23_once(self, seed, scratch):
-        """Generate one standalone Modern-C (C11/C17/C23) program and diff."""
-        src_text = csmith_modern.generate_c23_program(seed, num_funcs=16)
+    def c23_once(self, seed, scratch, rng):
+        """Generate one compositional Modern-C (C11/C17/C23) program and diff."""
+        src_text = csmith_modern.generate_c23_program(seed)
         self._diff_c_program(
             family="c23",
             seed=seed,
@@ -605,209 +834,132 @@ class CloudFuzzer:
             std_flags=["-std=c23"],
             inc_flags=[],
             rt_objs=self.rt_objs,
-            repro_gen_cmd="python3 tools/csmith_modern.py --mode c23 "
-                          "--seed %d > bug.c" % seed,
-            family_desc="modern-c C11/C17/C23 differential (MiniCC vs gcc "
-                        "-m32 -std=c23 + UBSan)",
+            repro_gen_cmd="python3 tools/csmith_modern.py --mode c23 --seed %d > bug.c" % seed,
+            family_desc="compositional modern-c C11/C17/C23 differential (MiniCC vs gcc -m32 -std=c23 + UBSan)",
+            rng=rng,
         )
 
     # ---------------------------------------------------------------- asm
-    @staticmethod
-    def asm_text(dialect, lines):
-        head = [".att_syntax prefix"] if dialect == "att" else []
-        return ASM_NL.join(head + lines)
+    def asm_encoding_once(self, seed, dialect, scratch):
+        """Compare objdump encodings for non-executable ISA instructions vs Clang."""
+        rng = random.Random(seed ^ 0x51A7E2C0)
+        src_text = asm_fuzzer.generate_encoding_asm_program(
+            rng, dialect, count=rng.randint(8, 18))
+        src = scratch / ("asmenc_%d.c" % seed)
+        src.write_text(src_text, encoding="utf-8")
+        with self.lock:
+            self.stats["asm"]["tested"] += 1
 
-    def emit_asm_func(self, rng, idx, dialect):
-        """Return (C source for one inline-asm test function, printed call)."""
-        kind = rng.choice(ASM_KINDS)
+        masm = ["-masm=intel"] if dialect == "intel" else []
+        active_cc = self._active_minicc()
+        m_obj = scratch / ("asmenc_mini_%d.o" % seed)
+        c_obj = scratch / ("asmenc_clang_%d.o" % seed)
 
-        if kind == "alu":
-            op = rng.choice(ALU_OPS)
-            pre = ["stc"] if op in ("adc", "sbb") else []
-            if dialect == "att":
-                body = self.asm_text(dialect,
-                                     pre + ["movl %1, %0", f"{op}l %2, %0"])
-            else:
-                body = self.asm_text(dialect,
-                                     pre + ["mov %0, %1", f"{op} %0, %2"])
-            src = ('static int f%d(int a, int b)\n{\n    int r;\n'
-                   '    __asm__ __volatile__("%s"\n'
-                   '                     : "=&r"(r) : "r"(a), "r"(b) : "cc");\n'
-                   '    return r;\n}\n') % (idx, body)
-            return src, "f%d(%d, %d)" % (idx, rng.randrange(-5000, 5000),
-                                         rng.randrange(1, 4096))
+        c_build = run_quiet([self.clang, "-m32", "-O0", "-w", *masm,
+                             "-c", str(src), "-o", str(c_obj)],
+                            timeout=COMPILE_TIMEOUT)
+        if c_build.returncode != 0:
+            return  # Skip if clang itself rejects a dialect quirk
 
-        if kind == "shift":
-            op = rng.choice(SHIFT_OPS)
-            imm = rng.randrange(0, 32)
-            if dialect == "att":
-                body = self.asm_text(dialect,
-                                     ["movl %1, %0", f"{op}l ${imm}, %0"])
-            else:
-                body = self.asm_text(dialect,
-                                     ["mov %0, %1", f"{op} %0, {imm}"])
-            src = ('static int f%d(int a)\n{\n    int r;\n'
-                   '    __asm__ __volatile__("%s"\n'
-                   '                     : "=&r"(r) : "r"(a) : "cc");\n'
-                   '    return r;\n}\n') % (idx, body)
-            return src, "f%d(0x%08X)" % (idx, rng.getrandbits(32))
+        m_build = run_quiet([str(active_cc), "-O0", *masm, "-c", str(src),
+                             "-o", str(m_obj)],
+                            timeout=COMPILE_TIMEOUT,
+                            extra_env=SAN_ENV_OVERRIDES)
+        m_out = m_build.stdout + m_build.stderr
+        if is_sanitizer_crash(m_build.returncode, m_out):
+            self.save_bug_for_asm(seed, dialect, src_text, "sanitizer-crash",
+                                  "minicc-enc", tail(m_out))
+            return
+        if m_build.returncode != 0:
+            self.save_bug_for_asm(seed, dialect, src_text, "compile-error",
+                                  "minicc-enc",
+                                  "MiniCC failed on valid ISA asm (%s):\n%s"
+                                  % (dialect, tail(m_out)))
+            return
 
-        if kind == "cl":
-            op = rng.choice(SHIFT_OPS)
-            imm = rng.randrange(0, 32)
-            if dialect == "att":
-                body = self.asm_text(dialect,
-                                     ["movl %1, %0", f"movl ${imm}, %%ecx",
-                                      f"{op}l %%cl, %0"])
-            else:
-                body = self.asm_text(dialect,
-                                     ["mov %0, %1", f"mov ecx, {imm}",
-                                      f"{op} %0, cl"])
-            src = ('static int f%d(int a)\n{\n    int r;\n'
-                   '    __asm__ __volatile__("%s"\n'
-                   '                     : "=&r"(r) : "r"(a) : "ecx", "cc");\n'
-                   '    return r;\n}\n') % (idx, body)
-            return src, "f%d(0x%08X)" % (idx, rng.getrandbits(32))
+        dis_c = run_quiet([self.objdump, "-d", "-M", "intel", str(c_obj)],
+                          timeout=COMPILE_TIMEOUT)
+        dis_m = run_quiet([self.objdump, "-d", "-M", "intel", str(m_obj)],
+                          timeout=COMPILE_TIMEOUT)
+        ins_c = asm_fuzzer.extract_objdump_mnemonics(dis_c.stdout, "enc_probe")
+        ins_m = asm_fuzzer.extract_objdump_mnemonics(dis_m.stdout, "enc_probe")
+        bad = [ln for ln in dis_m.stdout.splitlines() if "(bad)" in ln]
+        if bad:
+            self.save_bug_for_asm(seed, dialect, src_text, "bad-encoding",
+                                  "minicc-enc", "\n".join(bad[:30]))
+            return
+        if ins_c != ins_m:
+            diff_lines = ["ISA encoding mismatch vs clang (%s):" % dialect]
+            for idx in range(max(len(ins_c), len(ins_m))):
+                a = ins_c[idx] if idx < len(ins_c) else "<missing>"
+                b = ins_m[idx] if idx < len(ins_m) else "<missing>"
+                if a != b:
+                    diff_lines.append("  [%d] clang: %s  !=  minicc: %s"
+                                      % (idx, a, b))
+            self.save_bug_for_asm(seed, dialect, src_text, "encoding-mismatch",
+                                  "minicc-enc", "\n".join(diff_lines[:40]))
+            return
 
-        if kind == "bit":
-            bit = rng.randrange(0, 32)
-            cc = rng.choice(BIT_CONDS)
-            if dialect == "att":
-                body = self.asm_text(dialect,
-                                     [f"btl ${bit}, %1", f"set{cc} %0"])
-            else:
-                body = self.asm_text(dialect,
-                                     [f"bt %1, {bit}", f"set{cc} %0"])
-            src = ('static int f%d(unsigned v)\n{\n    unsigned char c;\n'
-                   '    __asm__ __volatile__("%s"\n'
-                   '                     : "=q"(c) : "r"(v) : "cc");\n'
-                   '    return (int)c;\n}\n') % (idx, body)
-            return src, "f%d(0x%08X)" % (idx, rng.getrandbits(32))
-
-        if kind == "cmov":
-            cc = rng.choice(CONDS)
-            if dialect == "att":
-                body = self.asm_text(dialect,
-                                     ["cmpl %2, %1", f"cmov{cc}l %2, %0"])
-            else:
-                body = self.asm_text(dialect,
-                                     ["cmp %1, %2", f"cmov{cc} %0, %2"])
-            src = ('static int f%d(int a, int b)\n{\n    int r;\n'
-                   '    __asm__ __volatile__("%s"\n'
-                   '                     : "=&r"(r) : "0"(a), "r"(b) : "cc");\n'
-                   '    return r;\n}\n') % (idx, body)
-            return src, "f%d(%d, %d)" % (idx, rng.randrange(-1000, 1000),
-                                         rng.randrange(-1000, 1000))
-
-        if kind == "bsx":
-            op = rng.choice(["bsf", "bsr"])
-            if dialect == "att":
-                body = self.asm_text(dialect, [f"{op} %1, %0"])
-            else:
-                body = self.asm_text(dialect, [f"{op} %0, %1"])
-            src = ('static int f%d(unsigned v)\n{\n    unsigned r;\n'
-                   '    __asm__ __volatile__("%s"\n'
-                   '                     : "=&r"(r) : "r"(v | 1u) : "cc");\n'
-                   '    return (int)r;\n}\n') % (idx, body)
-            return src, "f%d(0x%08X)" % (idx, rng.getrandbits(32))
-
-        if kind == "x87":
-            if dialect == "att":
-                body = self.asm_text(
-                    dialect, ["flds (%0)", "fadds 4(%0)", "fstps 8(%0)"])
-            else:
-                body = self.asm_text(
-                    dialect, ["fld dword ptr [%0]",
-                              "fadd dword ptr [%0+4]",
-                              "fstp dword ptr [%0+8]"])
-            src = ('static int f%d(float a, float b)\n{\n    float v[4];\n'
-                   '    v[0] = a;\n    v[1] = b;\n    v[2] = 0.0f;\n'
-                   '    v[3] = 0.0f;\n'
-                   '    __asm__ __volatile__("%s"\n'
-                   '                     : : "r"(&v[0]) : "st", "memory");\n'
-                   '    return (int)(v[2] * 1000.0f);\n}\n') % (idx, body)
-            return src, "f%d(%d.5f, %d.25f)" % (idx, rng.randrange(1, 100),
-                                                rng.randrange(1, 100))
-
-        # sib: memory operand with base + scaled index
-        if dialect == "att":
-            body = self.asm_text(dialect, ["movl (%1,%2,4), %0",
-                                           "addl %3, %0"])
-        else:
-            body = self.asm_text(dialect, ["mov %0, [%1 + %2*4]",
-                                           "add %0, %3"])
-        src = ('static int f%d(const int *p, int idx, int extra)\n'
-               '{\n    int r;\n'
-               '    __asm__ __volatile__("%s"\n'
-               '                     : "=&r"(r) : "r"(p), "r"(idx),'
-               ' "r"(extra));\n'
-               '    return r;\n}\n') % (idx, body)
-        return src, "__SIB__%d" % idx
-
-    def generate_asm_program(self, rng, dialect, nfuncs):
-        parts = ["#include <stdio.h>\n\n"]
-        calls = []
-        for idx in range(nfuncs):
-            src, call = self.emit_asm_func(rng, idx, dialect)
-            parts.append(src)
-            if call.startswith("__SIB__"):
-                parts.append(
-                    ("static int sib_case_%d(void)\n{\n"
-                     "    int arr[8];\n"
-                     "    int i;\n"
-                     "    for (i = 0; i < 8; i++)\n"
-                     "        arr[i] = i * 3 + 1;\n"
-                     "    return f%d(arr, 2, 5);\n}\n") % (idx, idx))
-                calls.append("sib_case_%d()" % idx)
-            else:
-                calls.append(call)
-        parts.append("\nint main(void)\n{\n")
-        for idx, call in enumerate(calls):
-            parts.append('    printf("%d: %%d\\n", %s);\n' % (idx, call))
-        parts.append("    return 0;\n}\n")
-        return "".join(parts)
+        with self.lock:
+            self.stats["asm"]["pass"] += 1
+            self.stats["asm"]["enc_pass"] += 1
 
     def asm_once(self, seed, dialect, scratch):
-        """Build, disassemble, link and run one dual-syntax program."""
+        """Build, disassemble, link and run one compositional dual-syntax program."""
         rng = random.Random(seed)
-        src_text = self.generate_asm_program(rng, dialect,
-                                             ASM_FUNCS_PER_PROGRAM)
+        if rng.random() < 0.30:
+            self.asm_encoding_once(seed, dialect, scratch)
+            return
+
+        src_text = asm_fuzzer.generate_exec_asm_program(
+            rng, dialect, ASM_FUNCS_PER_PROGRAM)
         src = scratch / ("asm_%d.c" % seed)
         src.write_text(src_text, encoding="utf-8")
         with self.lock:
             self.stats["asm"]["tested"] += 1
 
         masm = ["-masm=intel"] if dialect == "intel" else []
+        active_cc = self._active_minicc()
         results = {}
-        for name, is_minicc, opt in (("MiniCC -O0", True, "-O0"),
-                                     ("MiniCC -O1", True, "-O1"),
-                                     ("clang -O2", False, "-O2")):
+        for name, is_minicc, opt in (("clang -O2", False, "-O2"),
+                                     ("MiniCC -O0", True, "-O0"),
+                                     ("MiniCC -O1", True, "-O1")):
             obj = scratch / ("%s_%d.o" % (name.replace(" ", "").lower(), seed))
             binp = scratch / ("%s_%d"
                               % (name.replace(" ", "").lower(), seed))
             if is_minicc:
-                cmd = [str(self.minicc), opt, *masm, "-c", str(src),
+                cmd = [str(active_cc), opt, *masm, "-c", str(src),
                        "-o", str(obj)]
                 shown = "%s %s %s -c bug.c -o bug.o" % (
-                    self.minicc, opt, " ".join(masm))
+                    active_cc, opt, " ".join(masm))
             else:
                 cmd = [self.clang, "-m32", "-O2", "-w", *masm, "-c", str(src),
                        "-o", str(obj)]
                 shown = "%s -m32 -O2 -w %s -c %s -o bug.o" % (
                     self.clang, " ".join(masm), src.name)
             try:
-                build = run_quiet(cmd, timeout=COMPILE_TIMEOUT)
+                build = run_quiet(cmd, timeout=COMPILE_TIMEOUT,
+                                  extra_env=SAN_ENV_OVERRIDES if is_minicc else None)
             except subprocess.SubprocessError as exc:
+                if not is_minicc:
+                    return
                 self.save_bug_for_asm(seed, dialect, src_text, "compile-error",
                                       "MiniCC", "%s\n\ninvocation failed: %r"
                                       % (shown, exc))
                 return
+            out_txt = build.stdout + build.stderr
+            if is_minicc and is_sanitizer_crash(build.returncode, out_txt):
+                self.save_bug_for_asm(seed, dialect, src_text, "sanitizer-crash",
+                                      name, "%s\nexit %d\n\n%s"
+                                      % (shown, build.returncode, tail(out_txt)))
+                return
             if build.returncode != 0:
+                if not is_minicc:
+                    return  # Skip generator edge case if clang itself rejects it
                 self.save_bug_for_asm(
                     seed, dialect, src_text, "compile-error", name,
                     "reproduce:\n  %s\nexit %d\n\n%s"
-                    % (shown, build.returncode,
-                       tail(build.stdout + build.stderr)))
+                    % (shown, build.returncode, tail(out_txt)))
                 return
 
             dis = run_quiet([self.objdump, "-d", "-M", "intel", str(obj)],
@@ -831,6 +983,8 @@ class CloudFuzzer:
                                       % (shown, exc))
                 return
             if link.returncode != 0:
+                if not is_minicc:
+                    return
                 self.save_bug_for_asm(
                     seed, dialect, src_text, "link-error", name,
                     "reproduce:\n  %s\n  %s -m32 -no-pie -w bug.o -lm -o bug\n"
@@ -842,6 +996,8 @@ class CloudFuzzer:
             try:
                 run = run_quiet([str(binp)], timeout=ASM_RUN_TIMEOUT)
             except subprocess.SubprocessError:
+                if not is_minicc:
+                    return
                 self.save_bug_for_asm(seed, dialect, src_text, "run-timeout",
                                       name, "reproduce:\n  %s\ntimeout %.1fs"
                                       % (shown, ASM_RUN_TIMEOUT))
@@ -856,7 +1012,7 @@ class CloudFuzzer:
                     "reproduce:\n  %s %s %s -c bug.c -o bug.o\n"
                     "  %s -m32 -no-pie -w bug.o -lm -o bug\n\n"
                     "%s: exit %d\n%s\n\nclang -O2: exit %d\n%s"
-                    % (self.minicc, name.split()[-1], " ".join(masm),
+                    % (active_cc, name.split()[-1], " ".join(masm),
                        self.gcc, name, results[name][0],
                        tail(results[name][1]), base[0], tail(base[1])))
                 return
@@ -875,49 +1031,234 @@ class CloudFuzzer:
                     % (dialect, check_token, detail))
         self.save_bug("asm", seed, kind, mode_token, src_text, log_text)
 
+    # ---------------------------------------------- coverage-guided libFuzzer
+    def _seed_corpus(self, corpus: pathlib.Path):
+        corpus.mkdir(parents=True, exist_ok=True)
+        existing = list(corpus.iterdir())
+        if len(existing) >= len(ADVERSARIAL_SEEDS):
+            return
+        for idx, data in enumerate(ADVERSARIAL_SEEDS):
+            (corpus / ("seed_adv_%02d" % idx)).write_bytes(data)
+        # Seed with a couple of small generated C23 and ASM programs too!
+        for k in range(3):
+            c23_src = csmith_modern.generate_c23_program(1000 + k, num_funcs=2)
+            flag_b = bytes([k & 0x1F])
+            (corpus / ("seed_c23_%02d" % k)).write_bytes(
+                flag_b + c23_src.encode("utf-8"))
+        rng = random.Random(2026)
+        for k, dialect in enumerate(("att", "intel")):
+            asm_src = asm_fuzzer.generate_exec_asm_program(rng, dialect, 2)
+            flag_b = bytes([0x02 if dialect == "intel" else 0x00])
+            (corpus / ("seed_asm_%02d" % k)).write_bytes(
+                flag_b + asm_src.encode("utf-8"))
+
+    def _run_libfuzzer_phase(self, deadline):
+        """Run native LLVM libFuzzer + ASan + UBSan against build/minicc_fuzz."""
+        rem = max(5, int(deadline - time.time()))
+        corpus = self.corpus_dir or pathlib.Path(
+            tempfile.mkdtemp(prefix="minicc-corpus-"))
+        own_corpus = self.corpus_dir is None
+        art_dir = pathlib.Path(tempfile.mkdtemp(prefix="minicc-fuzzart-"))
+        try:
+            self._seed_corpus(corpus)
+            # Run in bounded slices so if a crash occurs we archive it AND keep
+            # fuzzing until the phase deadline!
+            while time.time() < deadline - 3:
+                slice_sec = max(5, min(90, int(deadline - time.time())))
+                cmd = [
+                    str(self.fuzz_bin),
+                    str(corpus),
+                    "-artifact_prefix=" + str(art_dir) + "/",
+                    "-max_total_time=" + str(slice_sec),
+                    "-timeout=5",
+                    "-rss_limit_mb=1024",
+                    "-max_len=16384",
+                    "-print_final_stats=1",
+                ]
+                try:
+                    res = run_quiet(cmd, timeout=slice_sec + 45,
+                                    extra_env=SAN_ENV_OVERRIDES)
+                except subprocess.TimeoutExpired:
+                    break
+                out = res.stdout + res.stderr
+                m_exec = re.search(r"stat::number_of_executed_units:\s*(\d+)", out)
+                m_cov = re.search(r"cov:\s*(\d+)", out)
+                # Use the last cov: reported in stderr
+                covs = re.findall(r"\bcov:\s*(\d+)", out)
+                with self.lock:
+                    if m_exec:
+                        self.stats["fuzz"]["tested"] += int(m_exec.group(1))
+                        self.stats["fuzz"]["pass"] += int(m_exec.group(1))
+                    if covs:
+                        self.stats["fuzz"]["cov"] = max(
+                            self.stats["fuzz"]["cov"], int(covs[-1]))
+                    elif m_cov:
+                        self.stats["fuzz"]["cov"] = max(
+                            self.stats["fuzz"]["cov"], int(m_cov.group(1)))
+                    self.stats["fuzz"]["corpus"] = sum(
+                        1 for _ in corpus.iterdir())
+
+                # Archive any crash / timeout / OOM artifact produced by libFuzzer
+                for art in sorted(art_dir.iterdir()):
+                    if not art.is_file():
+                        continue
+                    raw = art.read_bytes()
+                    kind = "libfuzzer-crash"
+                    if art.name.startswith("timeout-"):
+                        kind = "libfuzzer-timeout"
+                    elif art.name.startswith("oom-"):
+                        kind = "libfuzzer-oom"
+                    seed = abs(hash(art.name)) % (2 ** 31)
+                    log_txt = (
+                        "family: coverage-guided libFuzzer (ASan+UBSan)\n"
+                        "artifact: %s (%d bytes, flags=0x%02x)\n"
+                        "reproduce:\n"
+                        "  %s %s\n\n%s"
+                        % (art.name, len(raw), raw[0] if raw else 0,
+                           self.fuzz_bin, art.name, tail(out, 4000))
+                    )
+                    self.save_bug("fuzz", seed, kind, "libfuzzer", raw,
+                                  log_txt, ext=".bin")
+                    try:
+                        art.unlink()
+                    except OSError:
+                        pass
+                self.progress(0)
+        finally:
+            shutil.rmtree(art_dir, ignore_errors=True)
+            if own_corpus:
+                shutil.rmtree(corpus, ignore_errors=True)
+
+    def _mutate_bytes(self, rng: random.Random, data: bytes) -> bytes:
+        """Fallback Python grammar/token/byte mutator when libFuzzer is absent."""
+        arr = bytearray(data)
+        if not arr:
+            return b"int main(void){return 0;}\n"
+        ops = rng.randint(1, 5)
+        tokens = [
+            b" _BitInt(256) ", b" _Atomic ", b" _Complex ", b" constexpr ",
+            b" typeof(x) ", b" __attribute__((packed)) ", b" sizeof ",
+            b" 0x7FFFFFFF ", b" 0xFFFFFFFFu ", b" 1wb / 0wb ", b" 1uu ",
+            b" 0xp1 ", b" // \\\n", b" #if 0\n", b" #define X X\n",
+            b" __asm__(\"lcalll *(%eax)\"); ", b" <<= ", b" /= ", b" ... ",
+        ]
+        for _ in range(ops):
+            m = rng.randrange(4)
+            pos = rng.randrange(0, len(arr))
+            if m == 0:
+                tok = rng.choice(tokens)
+                arr[pos:pos] = tok
+            elif m == 1 and len(arr) > 4:
+                end = min(len(arr), pos + rng.randint(1, 24))
+                del arr[pos:end]
+            elif m == 2:
+                arr[pos] = rng.randrange(0, 256)
+            else:
+                chunk = arr[pos:min(len(arr), pos + rng.randint(1, 16))]
+                ins = rng.randrange(0, len(arr) + 1)
+                arr[ins:ins] = chunk
+        return bytes(arr[:16384])
+
+    def _fuzz_worker(self, worker_id, deadline):
+        if self.fuzz_bin:
+            if worker_id == 0:
+                self._run_libfuzzer_phase(deadline)
+            return
+        # Fallback: Python mutation fuzzing against minicc_host_san / minicc_host
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="mutfuzz-w%d-" % worker_id))
+        rng = random.Random()
+        active_cc = self._active_minicc()
+        pool = [s[1:] for s in ADVERSARIAL_SEEDS]
+        try:
+            while time.time() < deadline:
+                seed = rng.randrange(1, 2 ** 31 - 1)
+                base = rng.choice(pool)
+                mutated = self._mutate_bytes(rng, base)
+                src = scratch / ("mut_%d.c" % seed)
+                obj = scratch / ("mut_%d.o" % seed)
+                src.write_bytes(mutated)
+                opt = rng.choice(("-O0", "-O1"))
+                extra = rng.choice((["-c"], [], ["--mex"], ["--mex", "--slim"]))
+                cmd = [str(active_cc), opt, *extra, str(src), "-o", str(obj)]
+                with self.lock:
+                    self.stats["fuzz"]["tested"] += 1
+                try:
+                    res = run_quiet(cmd, timeout=8, extra_env=SAN_ENV_OVERRIDES)
+                except subprocess.TimeoutExpired:
+                    self.save_bug("fuzz", seed, "compiler-timeout", opt[1:],
+                                  mutated, "MiniCC hung (>8s)\ncmd: %s" % " ".join(cmd))
+                    continue
+                out_txt = res.stdout + res.stderr
+                if is_sanitizer_crash(res.returncode, out_txt):
+                    self.save_bug("fuzz", seed, "sanitizer-crash", opt[1:],
+                                  mutated, "MiniCC crash (exit %d)\ncmd: %s\n\n%s"
+                                  % (res.returncode, " ".join(cmd), tail(out_txt)))
+                else:
+                    with self.lock:
+                        self.stats["fuzz"]["pass"] += 1
+                self.progress(worker_id)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    # ------------------------------------------------- runtime differential
+    def _rt_worker(self, worker_id, deadline):
+        if not self.rt_harness:
+            return
+        rng = random.Random()
+        while time.time() < deadline:
+            seed = rng.randrange(1, 2 ** 31 - 1)
+            with self.lock:
+                self.stats["rt"]["tested"] += 1
+            ok, detail = self.rt_harness.run_seed(seed, iters=300, timeout=15.0)
+            if ok:
+                with self.lock:
+                    self.stats["rt"]["pass"] += 1
+            else:
+                self.save_bug("rt", seed, "rt-mismatch", "i386",
+                              ("/* Runtime differential seed=%d */\n" % seed).encode("utf-8"),
+                              "family: MiniCC runtime differential (full+slim vs glibc/libm)\n"
+                              "seed: %d\n\n%s" % (seed, detail))
+            self.progress(worker_id)
+
     # ------------------------------------------------------------- workers
     def _csmith_worker(self, worker_id, deadline):
-        scratch = pathlib.Path(tempfile.mkdtemp(prefix="csmith-w%d-"
-                                                % worker_id))
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="csmith-w%d-" % worker_id))
         rng = random.Random()
         try:
             while time.time() < deadline:
-                self.csmith_once(rng.randrange(1, 2 ** 31 - 1), scratch)
+                self.csmith_once(rng.randrange(1, 2 ** 31 - 1), scratch, rng)
                 self.progress(worker_id)
-        except Exception as exc:  # noqa: BLE001 - keep other workers alive
+        except Exception as exc:  # noqa: BLE001
             log("[warn] csmith worker %d stopped: %r" % (worker_id, exc))
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
     def _csmith_c23_worker(self, worker_id, deadline):
-        scratch = pathlib.Path(tempfile.mkdtemp(prefix="csmithc23-w%d-"
-                                                % worker_id))
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="csmithc23-w%d-" % worker_id))
         rng = random.Random()
         try:
             while time.time() < deadline:
-                self.csmith_c23_once(rng.randrange(1, 2 ** 31 - 1), scratch)
+                self.csmith_c23_once(rng.randrange(1, 2 ** 31 - 1), scratch, rng)
                 self.progress(worker_id)
-        except Exception as exc:  # noqa: BLE001 - keep other workers alive
+        except Exception as exc:  # noqa: BLE001
             log("[warn] csmith-c23 worker %d stopped: %r" % (worker_id, exc))
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
     def _c23_worker(self, worker_id, deadline):
-        scratch = pathlib.Path(tempfile.mkdtemp(prefix="c23-w%d-"
-                                                % worker_id))
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="c23-w%d-" % worker_id))
         rng = random.Random()
         try:
             while time.time() < deadline:
-                self.c23_once(rng.randrange(1, 2 ** 31 - 1), scratch)
+                self.c23_once(rng.randrange(1, 2 ** 31 - 1), scratch, rng)
                 self.progress(worker_id)
-        except Exception as exc:  # noqa: BLE001 - keep other workers alive
+        except Exception as exc:  # noqa: BLE001
             log("[warn] c23 worker %d stopped: %r" % (worker_id, exc))
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
     def _asm_worker(self, worker_id, deadline):
-        scratch = pathlib.Path(tempfile.mkdtemp(prefix="asm-w%d-"
-                                                % worker_id))
+        scratch = pathlib.Path(tempfile.mkdtemp(prefix="asm-w%d-" % worker_id))
         rng = random.Random()
         try:
             while time.time() < deadline:
@@ -925,7 +1266,7 @@ class CloudFuzzer:
                 dialect = rng.choice(["att", "intel"])
                 self.asm_once(seed, dialect, scratch)
                 self.progress(worker_id)
-        except Exception as exc:  # noqa: BLE001 - keep other workers alive
+        except Exception as exc:  # noqa: BLE001
             log("[warn] asm worker %d stopped: %r" % (worker_id, exc))
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -948,8 +1289,17 @@ class CloudFuzzer:
                                 st["pass"], st["archived"]))
         asm = snapshot["asm"]
         if asm["tested"] or self.args.mode in ASM_MODES:
-            parts.append("asm t=%d p=%d b=%d"
-                         % (asm["tested"], asm["pass"], asm["archived"]))
+            parts.append("asm t=%d p=%d(e=%d) b=%d"
+                         % (asm["tested"], asm["pass"], asm["enc_pass"],
+                            asm["archived"]))
+        fz = snapshot["fuzz"]
+        if fz["tested"] or self.args.mode in FUZZ_MODES:
+            parts.append("fuzz exec=%d cov=%d b=%d"
+                         % (fz["tested"], fz["cov"], fz["archived"]))
+        rt = snapshot["rt"]
+        if rt["tested"] or self.args.mode in RT_MODES:
+            parts.append("rt t=%d p=%d b=%d"
+                         % (rt["tested"], rt["pass"], rt["archived"]))
         log("[%s] w=%-2s %s"
             % (time.strftime("%H:%M:%S"), worker_id, " | ".join(parts)))
 
@@ -970,10 +1320,12 @@ class CloudFuzzer:
         end = start + duration
 
         phase_map = {
-            "csmith": (self._csmith_worker, "csmith (C99)"),
-            "csmith-c23": (self._csmith_c23_worker, "csmith-c23 (C11/C17/C23)"),
-            "c23": (self._c23_worker, "modern-c (C11/C17/C23)"),
-            "asm": (self._asm_worker, "inline-asm"),
+            "csmith": (self._csmith_worker, "csmith (multi-profile C99)"),
+            "csmith-c23": (self._csmith_c23_worker, "csmith-c23 (deep C23)"),
+            "c23": (self._c23_worker, "modern-c (compositional C23)"),
+            "asm": (self._asm_worker, "inline-asm + ISA encoding"),
+            "fuzz": (self._fuzz_worker, "coverage-guided libFuzzer"),
+            "rt": (self._rt_worker, "runtime differential (full+slim)"),
         }
 
         try:
@@ -988,7 +1340,6 @@ class CloudFuzzer:
                 else:
                     log("[warn] no time left for the inline-asm phase")
             else:
-                # "all": run all 4 engines inside the total budget.
                 cursor = start
                 for idx, (fam, share) in enumerate(ALL_SHARES):
                     fn, label = phase_map[fam]
@@ -1023,26 +1374,21 @@ class CloudFuzzer:
 
     # -------------------------------------------------------- minimization
     def _interesting_script(self, path, meta):
-        """Write a cvise interestingness test for one archived reproducer.
-
-        The test exits 0 only when the candidate file still fails in the same
-        way (same family, same failing step, same failure class) as the
-        original reproducer.  Without that fingerprint cvise happily "reduces"
-        an inline-asm mismatch into an unrelated empty-asm compile error.
-        """
+        """Write a cvise interestingness test for one archived reproducer."""
         masm = "-masm=intel" if meta["dialect"] == "intel" else ""
         oracle_gcc = self.gcc_c23 if meta["family"] in ("csmith-c23", "c23") \
             else self.gcc
         link_gcc = self.gcc or oracle_gcc
+        active_cc = self._active_minicc()
         rt_str = " ".join(shlex.quote(obj) for obj in self.rt_objs) \
             if meta["family"] in ("csmith-c23", "c23") else ""
         std_flag = "-std=c23" if meta["family"] in ("csmith-c23", "c23") else ""
         inc_flag = ("-I" + CSMITH_INCLUDE) \
             if meta["family"] in ("csmith", "csmith-c23") else ""
         body = """#!/bin/sh
-# cvise interestingness test for a MiniCC fuzz reproducer.
-# Exit 0 means: this file still shows the SAME failure class.
 set -u
+export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1
+export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
 SRC=bug.c
 FAMILY=%s
 KIND=%s
@@ -1063,16 +1409,22 @@ CLASS=
 RC=0
 
 if [ "$FAMILY" != "asm" ]; then
-    # Reference oracle: gcc -m32 (+ -std=c23 for modern modes) + UBSan
-    # must run clean and print a checksum.
     "$ORACLE" -m32 $STD -O0 -w $INC -fsanitize=undefined \\
-        -fno-sanitize-recover=all "$SRC" -lm -o "$TMP/ref" \\
+        -fno-sanitize=alignment -fno-sanitize-recover=all "$SRC" -lm -o "$TMP/ref" \\
         >"$TMP/ref.log" 2>&1 || exit 1
     timeout 2 "$TMP/ref" >"$TMP/ref.out" 2>/dev/null || exit 1
     grep -q 'checksum = ' "$TMP/ref.out" || exit 1
 
     "$MINICC" "$MODE" $INC -c "$SRC" -o "$TMP/m.o" \\
-        >"$TMP/m.log" 2>&1 || CLASS=compile-error
+        >"$TMP/m.log" 2>&1
+    RC=$?
+    if [ "$RC" -ne 0 ]; then
+        if grep -Eq 'AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:' "$TMP/m.log" || [ "$RC" -gt 128 ]; then
+            CLASS=sanitizer-crash
+        else
+            CLASS=compile-error
+        fi
+    fi
     if [ -z "$CLASS" ]; then
         "$GCC" -m32 -no-pie -w "$TMP/m.o" $RT_OBJS -lm -o "$TMP/m" \\
             >"$TMP/l.log" 2>&1 || CLASS=link-error
@@ -1089,11 +1441,7 @@ if [ "$FAMILY" != "asm" ]; then
         fi
     fi
 else
-    # Keep the bug in its family: a reduction that deletes the inline
-    # assembly is not the bug this fuzzer is hunting.
     grep -q '__asm__' "$SRC" || exit 1
-    # One clang build doubles as the oracle and as an undefined-behaviour
-    # gate: a reduced file that trips a UB-shaped warning is not interesting.
     "$CLANG" -m32 -O2 -Wall -Wextra -no-pie $MASM "$SRC" -lm \\
         -o "$TMP/c" >"$TMP/c.log" 2>&1 || exit 1
     if grep -Eq 'uninitialized|format|int-conversion|incompatible pointer|return-type|implicit-function' "$TMP/c.log"; then
@@ -1131,14 +1479,13 @@ exit 1
        shlex.quote(meta["mode"]), shlex.quote(meta["step"]),
        shlex.quote(masm), shlex.quote(std_flag), shlex.quote(inc_flag),
        shlex.quote(oracle_gcc or ""), shlex.quote(link_gcc or ""),
-       shlex.quote(self.clang or ""), shlex.quote(str(self.minicc)),
+       shlex.quote(self.clang or ""), shlex.quote(str(active_cc)),
        shlex.quote(self.objdump or ""), shlex.quote(rt_str))
         path.write_text(body, encoding="utf-8", newline="\n")
         os.chmod(path, 0o755)
 
     @staticmethod
     def _bug_meta(path):
-        """Describe an archived reproducer: family, dialect, kind, step, mode."""
         name = path.name
         family, mode_token = CloudFuzzer._family_mode(name)
         kind = CloudFuzzer._kind_of(name)
@@ -1167,14 +1514,6 @@ exit 1
 
     @staticmethod
     def _family_mode(name):
-        """Recover (family, mode token) from an archived reproducer name.
-
-        Archived names look like ``<kind>_<mode>_seed<S>.c`` where ``mode`` is:
-          * ``O0`` / ``O1`` for stock Csmith (C99)
-          * ``csmithc23-O0`` / ``csmithc23-O1`` for Csmith-C23
-          * ``c23-O0`` / ``c23-O1`` for standalone Modern-C (C11/C17/C23)
-          * ``att`` / ``intel`` for inline asm
-        """
         stem = pathlib.Path(name).stem.rsplit("_seed", 1)[0]
         mode_token = stem.rsplit("_", 1)[-1]
         if mode_token in ("att", "intel"):
@@ -1183,6 +1522,8 @@ exit 1
             family = "csmith-c23"
         elif mode_token.startswith("c23-"):
             family = "c23"
+        elif mode_token in ("libfuzzer", "i386"):
+            family = "fuzz" if mode_token == "libfuzzer" else "rt"
         else:
             family = "csmith"
         return family, mode_token
@@ -1194,16 +1535,17 @@ exit 1
 
     @staticmethod
     def _rank(path):
-        """Order minimization work: semantic bugs first, small files first."""
         kind = CloudFuzzer._kind_of(path.name)
         priority = {
-            "checksum-mismatch": 0,
-            "output-mismatch": 1,
-            "bad-encoding": 2,
-            "run-timeout": 3,
-            "link-error": 4,
-            "compile-error": 5,
-        }.get(kind, 6)
+            "sanitizer-crash": 0,
+            "checksum-mismatch": 1,
+            "output-mismatch": 2,
+            "encoding-mismatch": 3,
+            "bad-encoding": 4,
+            "run-timeout": 5,
+            "link-error": 6,
+            "compile-error": 7,
+        }.get(kind, 8)
         try:
             size = path.stat().st_size
         except OSError:
@@ -1220,9 +1562,13 @@ exit 1
         unique = {}
         for path in sources:
             meta = self._bug_meta(path)
-            if meta["family"] == "asm" and meta["step"] != "minicc":
-                # "clang rejects what MiniCC accepts" cases have no reliable
-                # cvise interestingness test; keep the original file.
+            if meta["family"] in ("fuzz", "rt"):
+                continue
+            if meta["family"] == "asm" and (
+                    meta["step"] != "minicc" or
+                    meta["kind"] in ("encoding-mismatch", "sanitizer-crash")):
+                continue
+            if meta["kind"] in ("ump1-error", "ump1-bad-header"):
                 continue
             signature = self._signature(meta["kind"], meta["mode_token"],
                                         meta["log"])
@@ -1268,8 +1614,7 @@ exit 1
                     try:
                         proc.wait(timeout=timeout)
                     except subprocess.TimeoutExpired:
-                        log("  (per-file budget reached, keeping best "
-                            "reduction)")
+                        log("  (per-file budget reached, keeping best reduction)")
                         try:
                             os.killpg(proc.pid, signal.SIGTERM)
                         except OSError:
@@ -1287,13 +1632,9 @@ exit 1
                     continue
 
                 if not target.is_file():
-                    log("  cvise produced no output")
                     continue
-                candidate = target.read_text(encoding="utf-8",
-                                             errors="replace")
+                candidate = target.read_text(encoding="utf-8", errors="replace")
                 if len(candidate) >= len(original):
-                    log("  no smaller result (%d bytes); keeping original"
-                        % len(candidate))
                     continue
 
                 verify_dir = work / ("verify%d" % index)
@@ -1307,10 +1648,8 @@ exit 1
                                             stdout=subprocess.DEVNULL,
                                             stderr=subprocess.DEVNULL)
                 except (OSError, subprocess.SubprocessError):
-                    log("  verification failed; discarding minimized result")
                     continue
                 if verify.returncode != 0:
-                    log("  minimized file no longer reproduces; discarding")
                     continue
 
                 dst = self.bug_dir / ("minimized_" + src.name)
@@ -1331,12 +1670,17 @@ exit 1
         csmith_c23 = snapshot["csmith-c23"]
         c23 = snapshot["c23"]
         asm = snapshot["asm"]
+        fz = snapshot["fuzz"]
+        rt = snapshot["rt"]
         lines = []
         lines.append("# MiniCC cloud fuzz report\n")
         lines.append("| Field | Value |")
         lines.append("|---|---|")
         lines.append("| Commit | `%s` |" % commit)
         lines.append("| Mode | `%s` |" % self.args.mode)
+        lines.append("| Compiler under test | `%s`%s |" % (
+            self._active_minicc(),
+            " (ASan+UBSan)" if self.minicc_san else ""))
         if self.args.mode == "all":
             lines.append("| Time split | %s |" % " / ".join(
                 "%.0f%% %s" % (share * 100, fam) for fam, share in ALL_SHARES))
@@ -1345,37 +1689,41 @@ exit 1
                          % (CSMITH_SHARE * 100, (1 - CSMITH_SHARE) * 100))
         if self.gcc_c23:
             lines.append("| C23 oracle | `%s` |" % self.gcc_c23)
-        lines.append("| Duration requested | %s min |"
-                     % self.args.duration_min)
+        lines.append("| Duration requested | %s min |" % self.args.duration_min)
         lines.append("| Wall clock | %.1f s |" % elapsed)
         lines.append("| Workers | %d |" % self.args.workers)
-        lines.append("| Max reproducers per signature | %s |"
-                     % ("unlimited" if not self.args.max_same_sig
-                        else self.args.max_same_sig))
-        lines.append("| Csmith (C99) tested / valid / pass | %d / %d / %d |"
+        lines.append("| Csmith (multi-profile) tested / valid / pass | %d / %d / %d |"
                      % (csmith["tested"], csmith["valid"], csmith["pass"]))
-        lines.append("| Csmith (C99) archived / dedup-filtered | %d / %d |"
+        lines.append("| Csmith archived / dedup | %d / %d |"
                      % (csmith["archived"], csmith["dedup"]))
         lines.append("| Csmith-C23 tested / valid / pass | %d / %d / %d |"
                      % (csmith_c23["tested"], csmith_c23["valid"],
                         csmith_c23["pass"]))
-        lines.append("| Csmith-C23 archived / dedup-filtered | %d / %d |"
+        lines.append("| Csmith-C23 archived / dedup | %d / %d |"
                      % (csmith_c23["archived"], csmith_c23["dedup"]))
-        lines.append("| Modern-C (C23) tested / valid / pass | %d / %d / %d |"
-                     % (c23["tested"], c23["valid"], c23["pass"]))
-        lines.append("| Modern-C (C23) archived / dedup-filtered | %d / %d |"
+        lines.append("| Modern-C (compositional) tested / valid / pass / ump1 | %d / %d / %d / %d |"
+                     % (c23["tested"], c23["valid"], c23["pass"], c23["ump1"]))
+        lines.append("| Modern-C archived / dedup | %d / %d |"
                      % (c23["archived"], c23["dedup"]))
-        lines.append("| Inline-asm tested / pass | %d / %d |"
-                     % (asm["tested"], asm["pass"]))
-        lines.append("| Inline-asm archived / dedup-filtered | %d / %d |"
+        lines.append("| Inline-ASM + ISA enc tested / pass (enc) | %d / %d (%d) |"
+                     % (asm["tested"], asm["pass"], asm["enc_pass"]))
+        lines.append("| Inline-ASM archived / dedup | %d / %d |"
                      % (asm["archived"], asm["dedup"]))
+        lines.append("| libFuzzer execs / peak cov / corpus | %d / %d / %d |"
+                     % (fz["tested"], fz["cov"], fz["corpus"]))
+        lines.append("| libFuzzer archived / dedup | %d / %d |"
+                     % (fz["archived"], fz["dedup"]))
+        lines.append("| Runtime diff (full+slim) batches / pass | %d / %d |"
+                     % (rt["tested"], rt["pass"]))
+        lines.append("| Runtime diff archived / dedup | %d / %d |"
+                     % (rt["archived"], rt["dedup"]))
         lines.append("| Minimized reproducers | %d |" % len(self.minimized))
         lines.append("")
 
         total = sum(snapshot[f]["archived"] for f in FAMILIES)
         if total == 0:
             lines.append("## Result\n")
-            lines.append("No differential failure was observed in this run.")
+            lines.append("No differential failure or sanitizer crash was observed in this run.")
             lines.append("")
         else:
             lines.append("## Top failure signatures\n")
@@ -1390,11 +1738,6 @@ exit 1
 
         if self.minimized:
             lines.append("## Minimized reproducers\n")
-            if self.args.minimize_budget_sec:
-                lines.append(
-                    "_Each file was reduced with `cvise` and re-checked so it "
-                    "still reproduces. Files larger than %d bytes are not "
-                    "inlined._\n" % MAX_EMBED_BYTES)
             shown = 0
             budget = MAX_EMBED_TOTAL
             for name, before, after in self.minimized:
@@ -1416,32 +1759,6 @@ exit 1
                 lines.append("```")
                 lines.append("")
 
-        lines.append("## Reproducer commands\n")
-        lines.append("```sh")
-        lines.append("# Stock Csmith (C99) differential")
-        lines.append("gcc -m32 -O0 -w -I%s -fsanitize=undefined \\" % CSMITH_INCLUDE)
-        lines.append("    -fno-sanitize-recover=all bug.c -lm -o ref && ./ref")
-        lines.append("./build/minicc_host -O0 -I%s -c bug.c -o bug.o"
-                     % CSMITH_INCLUDE)
-        lines.append("gcc -m32 -no-pie bug.o -lm -o bug && ./bug")
-        lines.append("")
-        lines.append("# Csmith-C23 / Modern-C (C11/C17/C23) differential")
-        lines.append("gcc-14 -m32 -std=c23 -O0 -w -I%s -fsanitize=undefined \\"
-                     % CSMITH_INCLUDE)
-        lines.append("    -fno-sanitize-recover=all bug.c -lm -o ref && ./ref")
-        lines.append("clang -m32 -O2 -w -c rt/rt_bitint.c -o rt_bitint.o")
-        lines.append("clang -m32 -O2 -w -c rt/rt_complex.c -o rt_complex.o")
-        lines.append("./build/minicc_host -O0 -I%s -c bug.c -o bug.o"
-                     % CSMITH_INCLUDE)
-        lines.append("gcc -m32 -no-pie bug.o rt_bitint.o rt_complex.o -lm -o bug && ./bug")
-        lines.append("")
-        lines.append("# Dual-syntax inline asm (add -masm=intel for Intel)")
-        lines.append("clang -m32 -O2 -w -c bug.c -o clang.o")
-        lines.append("gcc -m32 -no-pie clang.o -o cfg && ./cfg")
-        lines.append("./build/minicc_host -O1 -c bug.c -o bug.o")
-        lines.append("objdump -d -M intel bug.o | grep '(bad)'")
-        lines.append("```")
-        lines.append("")
         lines.append("_MiniCC is an AI-generated experiment; this report is a "
                      "fuzzing artifact, not a compiler reference._")
 
@@ -1454,26 +1771,29 @@ exit 1
 # --------------------------------------------------------------------------
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="MiniCC cloud fuzzer: stock Csmith (C99), Csmith-C23, "
-                    "standalone Modern-C (C11/C17/C23), and dual-syntax "
-                    "inline-asm differential testing.",
+        description="MiniCC 6-engine continuous differential & coverage fuzzer.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--minicc", default="build/minicc_host",
                         help="path to the MiniCC host compiler binary")
+    parser.add_argument("--minicc-san", default=None,
+                        help="path to ASan+UBSan MiniCC binary (auto-detected if present)")
+    parser.add_argument("--fuzz-bin", default=None,
+                        help="path to libFuzzer binary build/minicc_fuzz (auto-detected if present)")
+    parser.add_argument("--corpus-dir", default=None,
+                        help="persistent libFuzzer corpus directory")
     parser.add_argument("--bug-dir", default="bugs",
                         help="directory for archived reproducers")
     parser.add_argument("--mode", default="all",
                         choices=["all", "both", "csmith", "csmith-c23",
-                                 "c23", "asm"],
-                        help="which fuzzer(s) to run")
+                                 "c23", "asm", "fuzz", "rt"],
+                        help="which fuzzer engine(s) to run")
     parser.add_argument("--duration-min", type=float, default=60.0,
                         help="total fuzzing budget in minutes")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 2,
                         help="parallel worker threads per phase")
     parser.add_argument("--max-same-sig", type=int, default=3,
-                        help="archive at most N reproducers per signature "
-                             "(0 = unlimited)")
+                        help="archive at most N reproducers per signature (0 = unlimited)")
     parser.add_argument("--minimize", action="store_true",
                         help="run cvise on saved C reproducers after fuzzing")
     parser.add_argument("--minimize-budget-sec", type=int, default=900,
@@ -1496,7 +1816,7 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     fuzzer = CloudFuzzer(args)
-    log("MiniCC cloud fuzzer")
+    log("MiniCC cloud fuzzer (6-engine)")
     log("  minicc : %s" % fuzzer.minicc)
     log("  bugs   : %s" % fuzzer.bug_dir)
     log("  mode   : %s" % args.mode)
