@@ -542,6 +542,12 @@ static void i64_gen_bf_assign(CgGen *g, Node *n)
 {
     Member *m = n->lhs->member;
 
+    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
+        n->cast_ty && cc_bitint_wide(n->cast_ty) &&
+        n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+        cg_bi_gen_bf_narrow_assign(g, n);
+        return;
+    }
     if (n->op == OP_PRE_INC || n->op == OP_PRE_DEC ||
         n->op == OP_POST_INC || n->op == OP_POST_DEC) {
         i64_gen_bf_incdec(g, n);

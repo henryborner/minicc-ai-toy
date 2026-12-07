@@ -2668,14 +2668,24 @@ static void cg_gen_bf_assign32(CgGen *g, Node *n)
 {
     Member *m = n->lhs->member;
 
+    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
+        n->cast_ty && cc_bitint_wide(n->cast_ty) &&
+        n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+        cg_bi_gen_bf_narrow_assign(g, n);
+        return;
+    }
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
         if (n->assign_off)
             emit_mov_ebp_disp_eax(g, n->assign_off);
         else
             emit_push_eax(g);
-        cg_gen_expr(g, n->rhs);
-        cg_convert_to(g, m->type, n->rhs ? n->rhs->type : NULL);
+        if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+            cg_bi_to_scalar(g, n->rhs, m->type);
+        } else {
+            cg_gen_expr(g, n->rhs);
+            cg_convert_to(g, m->type, n->rhs ? n->rhs->type : NULL);
+        }
         if (cg_bf_unit_size(m) > 4) {
             if (cg_bf_signed(m))
                 emit_cdq(g);
@@ -2707,7 +2717,10 @@ static void cg_gen_bf_assign32(CgGen *g, Node *n)
         emit8(g, 0x24);              /* mov eax, [esp] (unit address) */
         cg_bf_read_unit(g, m);
         emit_push_eax(g);            /* old member value */
-        cg_gen_expr(g, n->rhs);
+        if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type))
+            cg_bi_to_scalar(g, n->rhs, m->type);
+        else
+            cg_gen_expr(g, n->rhs);
         emit_pop_ecx(g);             /* old -> ECX */
         cg_emit_binop(g, bop, m->type, 0, 1, 0, 0, 0);
         if (cg_bf_unit_size(m) > 4) {

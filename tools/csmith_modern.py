@@ -1292,11 +1292,23 @@ class RandomProgramBuilder:
                     # Explicitly test double (> 2^63) -> 64-bit unsigned bit-field!
                     dlit = _lit_for_type(self.r, Ty("double", "double", 64), high_u64=True)
                     lines.append("        %s.s.%s = %s;" % (gvar, mname, dlit))
+                elif is_bf and mty.unsigned and self.r.chance(25):
+                    # Wide _BitInt RHS into a narrow bit-field lvalue.
+                    lines.append("        %s.s.%s = (unsigned _BitInt(128))3uwb;"
+                                 % (gvar, mname))
                 else:
                     lines.append("        %s.s.%s = %s;" % (gvar, mname, _lit_for_type(self.r, mty)))
                 if is_bf and self.r.chance(50):
                     # Compound op or ++ on bit-field!
-                    if mty.unsigned:
+                    if mty.unsigned and self.r.chance(50):
+                        # A wide _BitInt divisor must be widened, not truncated
+                        # to the bit-field's storage unit (C23 6.5.16.2).
+                        w = self.r.pick((65, 96, 128))
+                        sh = self.r.randint(32, w - 2)
+                        op = self.r.pick(("/=", "%="))
+                        lines.append("        %s.s.%s %s (((unsigned _BitInt(%d))1uwb << %d));"
+                                     % (gvar, mname, op, w, sh))
+                    elif mty.unsigned:
                         lines.append("        %s.s.%s += 3u;" % (gvar, mname))
                     else:
                         lines.append("        %s.s.%s ^= 1;" % (gvar, mname))

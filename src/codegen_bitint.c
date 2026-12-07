@@ -794,6 +794,93 @@ void cg_bi_gen_narrow_assign(CgGen *g, Node *n)
     b_add_esp(g, 4);                    /* drop destination address */
 }
 
+/* Bit-field lvalues cannot go through cg_bi_gen_narrow_assign because they
+ * have no plain object address.  Read the storage unit through the bit-field
+ * helpers, divide in the wide common type, then store the low bits back. */
+void cg_bi_gen_bf_narrow_assign(CgGen *g, Node *n)
+{
+    Member *m = n->lhs ? n->lhs->member : NULL;
+    Type *ct = n->cast_ty;
+    int ub;
+    int src_uns;
+    int is_div = (n->op == OP_DIV_ASSIGN);
+
+    if (!m || !ct || ct->kind != TY_BITINT || ct->bitint_width <= 64 ||
+        n->bi_tmp1 == 0 || n->bi_tmp2 == 0) {
+        cg_err(g, n,
+               "internal error: missing wide temporary for bit-field assignment");
+        emit_xor_eax_eax(g);
+        return;
+    }
+    ub = m->bf_unit_size;
+    if (ub < 1)
+        ub = 1;
+    if (ub > 8)
+        ub = 8;
+    src_uns = (m->type && (m->type->is_unsigned ||
+                           m->type->kind == TY_BOOL)) ? 1 : 0;
+
+    cg_gen_addr(g, n->lhs);             /* unit base address */
+    emit_push_eax(g);                   /* [esp] = unit address */
+    emit8(g, 0x8B);
+    emit8(g, 0x04);
+    emit8(g, 0x24);                     /* mov eax, [esp] */
+    cg_bf_read_unit(g, m);              /* old value in EAX or EDX:EAX */
+    if (ub <= 4) {
+        if (src_uns)
+            emit8(g, 0x31), emit8(g, 0xD2); /* xor edx, edx */
+        else
+            emit8(g, 0x99);             /* cdq */
+    }
+
+    /* tmp1 = (common type)old member value */
+    b_push_imm(g, src_uns);
+    emit8(g, 0x52);                     /* push edx */
+    emit8(g, 0x50);                     /* push eax */
+    b_push_imm(g, ct->is_unsigned ? 1 : 0);
+    b_push_imm(g, ct->bitint_width);
+    emit_lea_eax_ebp(g, n->bi_tmp1);
+    emit_push_eax(g);
+    b_call_rt(g, "__bi_from_i64", n);
+    b_add_esp(g, 24);
+
+    /* tmp2 = (common type)rhs */
+    emit_lea_eax_ebp(g, n->bi_tmp2);
+    emit_push_eax(g);
+    cg_bi_eval_to_ptr(g, n->rhs, ct);
+    b_add_esp(g, 4);
+
+    b_push_imm(g, ct->is_unsigned ? 1 : 0);
+    b_push_imm(g, ct->bitint_width);
+    b_push_frame(g, n->bi_tmp2);        /* b */
+    b_push_frame(g, n->bi_tmp1);        /* a */
+    if (is_div) {
+        emit8(g, 0x6A);
+        emit8(g, 0x00);                 /* push 0 (no remainder output) */
+        b_push_frame(g, n->bi_tmp1);    /* q = tmp1 */
+    } else {
+        b_push_frame(g, n->bi_tmp2);    /* r = tmp2 */
+        emit8(g, 0x6A);
+        emit8(g, 0x00);                 /* push 0 (no quotient output) */
+    }
+    b_call_rt(g, "__bi_divmod", n);
+    b_add_esp(g, 24);
+
+    emit8(g, 0x8B);
+    emit8(g, 0x0C);
+    emit8(g, 0x24);                     /* mov ecx, [esp] (unit address) */
+    emit_lea_eax_ebp(g, is_div ? n->bi_tmp1 : n->bi_tmp2);
+    if (ub > 4) {
+        emit8(g, 0x8B);
+        emit8(g, 0x50);
+        emit8(g, 0x04);                 /* mov edx, [eax+4] */
+    }
+    emit8(g, 0x8B);
+    emit8(g, 0x00);                     /* mov eax, [eax] */
+    b_add_esp(g, 4);                    /* drop unit address */
+    cg_bf_store_unit(g, m);             /* masks to bit width, leaves value */
+}
+
 static void bi_gen_incdec(CgGen *g, Node *n)
 {
     Type *t = n->lhs->type;

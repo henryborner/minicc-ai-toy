@@ -208,6 +208,8 @@ void cg_bi_to_scalar(CgGen *g, Node *n, Type *target);
 /* Narrow integer LHS combined with a wide _BitInt(>64) RHS: perform `/=` or
  * `%=` in the wide common type and store the truncated result back. */
 void cg_bi_gen_narrow_assign(CgGen *g, Node *n);
+/* Same, for a bit-field lvalue (read/store through the bit-field unit). */
+void cg_bi_gen_bf_narrow_assign(CgGen *g, Node *n);
 void cg_bi_push_arg(CgGen *g, Node *arg, Type *ty);
 
 #endif /* MINICC_CODEGEN_INTERNAL_H */
