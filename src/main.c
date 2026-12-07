@@ -171,7 +171,7 @@ int main(int argc, char **argv)
     int mex_mode = 0;
     int mex_gui = 0;
     char mex_name[16];
-    mex_name[0] = '\0';
+    memset(mex_name, 0, sizeof(mex_name));
 #ifdef MINICC_GUEST
     /* M11c `cc -run FILE.C [args...]` state. */
     const char *run_src = NULL;

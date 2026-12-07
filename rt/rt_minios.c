@@ -167,7 +167,15 @@ int minios_canvas_event(struct minios_canvas_event *ev) {
 }
 
 void minios_canvas_size(int *w, int *h) {
-    uint32_t packed = (uint32_t)sys_canvas_ctl(2, NULL);
+    int r = sys_canvas_ctl(2, NULL);
+    if (r < 0) {
+        if (w)
+            *w = 0;
+        if (h)
+            *h = 0;
+        return;
+    }
+    uint32_t packed = (uint32_t)r;
     if (w)
         *w = (int)(packed >> 16);
     if (h)
@@ -175,7 +183,15 @@ void minios_canvas_size(int *w, int *h) {
 }
 
 void minios_screen_size(int *w, int *h) {
-    uint32_t packed = (uint32_t)sys_canvas_ctl(3, NULL);
+    int r = sys_canvas_ctl(3, NULL);
+    if (r < 0) {
+        if (w)
+            *w = 0;
+        if (h)
+            *h = 0;
+        return;
+    }
+    uint32_t packed = (uint32_t)r;
     if (w)
         *w = (int)(packed >> 16);
     if (h)
@@ -185,6 +201,8 @@ void minios_screen_size(int *w, int *h) {
 void minios_canvas_blit(int x, int y, int w, int h, const uint8_t *pixels) {
     struct minios_canvas_cmd cmd;
     if (!pixels || w <= 0 || h <= 0)
+        return;
+    if ((uint32_t)w > 0x7FFFFFFFu / (uint32_t)h)
         return;
     memset(&cmd, 0, sizeof(cmd));
     cmd.op = 7;
@@ -200,6 +218,8 @@ void minios_canvas_blit(int x, int y, int w, int h, const uint8_t *pixels) {
 void minios_canvas_blit32(int x, int y, int w, int h, const uint32_t *pixels) {
     struct minios_canvas_cmd cmd;
     if (!pixels || w <= 0 || h <= 0)
+        return;
+    if ((uint32_t)w > 0x1FFFFFFFu / (uint32_t)h)
         return;
     cmd.op = 10;
     cmd.x = (uint32_t)x;

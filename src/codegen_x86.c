@@ -2072,8 +2072,10 @@ static void cg_gen_assign(CgGen *g, Node *n)
         }
         if (!ptr_lhs && n->rhs && n->rhs->type && cg_i64_type(n->rhs->type) &&
             (bop == OP_DIV || bop == OP_MOD)) {
-            /* Usual arithmetic conversions widen LHS to 64-bit before / or %. */
-            int is_u = (lt && lt->is_unsigned) || n->rhs->type->is_unsigned;
+            /* Usual arithmetic conversions widen LHS to 64-bit before / or %.
+             * Because signed 64-bit represents every <=32-bit unsigned value,
+             * the common type is unsigned iff the 64-bit RHS is unsigned. */
+            int is_u = n->rhs->type->is_unsigned ? 1 : 0;
             const char *fn = is_u ? (bop == OP_DIV ? "__udivdi3" : "__umoddi3")
                                   : (bop == OP_DIV ? "__divdi3"  : "__moddi3");
             cg_gen_addr(g, n->lhs);
@@ -2117,9 +2119,14 @@ static void cg_gen_assign(CgGen *g, Node *n)
         emit_pop_ecx(g);             /* old in ECX */
         {
             Type *op_ty = lt;
-            if ((bop == OP_DIV || bop == OP_MOD) && n->rhs && n->rhs->type &&
-                n->rhs->type->is_unsigned && lt && !lt->is_unsigned && lt->size >= 4)
-                op_ty = g->cc->ty_uint;
+            if (bop == OP_DIV || bop == OP_MOD) {
+                int lu = lt && lt->is_unsigned &&
+                         (lt->size >= 4 || lt->kind == TY_BITINT);
+                int ru = n->rhs && n->rhs->type && n->rhs->type->is_unsigned &&
+                         (n->rhs->type->size >= 4 ||
+                          n->rhs->type->kind == TY_BITINT);
+                op_ty = (lu || ru) ? g->cc->ty_uint : g->cc->ty_int;
+            }
             cg_emit_binop(g, bop, op_ty, 0, scale, scale_off, ptr_lhs, 0);
         }
         cg_convert_to(g, lt, lt);
@@ -2801,7 +2808,7 @@ static void cg_store_local_expr(CgGen *g, Sym *s, int off, Type *t,
      * frame.  The value is pushed instead and the EBP-relative address is
      * recomputed after the RHS has returned. */
     if (cg_i64_type(t)) {
-        cg_i64_eval_any(g, expr);
+        cg_i64_eval_to(g, expr, t);
         cg_bitint_norm(g, t);
         emit8(g, 0x52);             /* push edx */
         emit_push_eax(g);           /* push eax */
@@ -2850,7 +2857,7 @@ static void cg_walk_local_init(CgGen *g, Sym *sym, InitItem *it, Type *t)
             cg_emit_local_addr(g, sym, it->offset);
             emit_push_eax(g);
             if (cg_bf_unit_size(m) > 4)
-                cg_i64_eval_any(g, it->expr);
+                cg_i64_eval_to(g, it->expr, m->type);
             else {
                 cg_gen_expr(g, it->expr);
                 cg_convert_to(g, m->type, it->expr ? it->expr->type : NULL);

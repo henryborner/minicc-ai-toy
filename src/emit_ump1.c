@@ -323,16 +323,19 @@ int cg_emit_ump1(CcState *cc, CgOutput *out, const char *path, int allow_large)
     if (out->mex_mode &&
         fwrite(mexhdr, 1, sizeof(mexhdr), fp) != sizeof(mexhdr)) {
         fclose(fp);
+        (void)remove(path);
         emit_error(cc, "short write while creating MEX1 header");
         goto done;
     }
     if (image_size > 0 &&
         fwrite(img.data, 1, (size_t)image_size, fp) != (size_t)image_size) {
         fclose(fp);
+        (void)remove(path);
         emit_error(cc, "short write while creating output file");
         goto done;
     }
     if (fclose(fp) != 0) {
+        (void)remove(path);
         emit_error(cc, "failed to flush output file");
         goto done;
     }
@@ -1007,10 +1010,12 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
     if (img.len > 0 &&
         fwrite(img.data, 1, (size_t)img.len, fp) != (size_t)img.len) {
         fclose(fp);
+        (void)remove(path);
         emit_error(cc, "ELF32: short write while creating object file");
         goto done;
     }
     if (fclose(fp) != 0) {
+        (void)remove(path);
         emit_error(cc, "ELF32: failed to flush object file");
         goto done;
     }

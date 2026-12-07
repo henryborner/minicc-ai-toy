@@ -554,10 +554,11 @@ static void bi_gen_assign(CgGen *g, Node *n)
             b_push_esp(g, 16);          /* d */
         }
         b_call_rt(g, n->op == OP_SHL_ASSIGN ? "__bi_shl" : "__bi_shr", n);
-        b_add_esp(g, 24);
         if (n->assign_off) {
+            b_add_esp(g, 24);           /* 5 args (20) + count (4) */
             emit_mov_eax_ebp_disp(g, n->assign_off);
         } else {
+            b_add_esp(g, 20);           /* 5 args (20); [esp] = saved address */
             emit8(g, 0x8B);
             emit8(g, 0x44);
             emit8(g, 0x24);

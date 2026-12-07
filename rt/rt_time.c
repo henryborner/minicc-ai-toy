@@ -115,9 +115,9 @@ time_t time(time_t *tloc) {
 }
 
 int timespec_get(struct timespec *ts, int base) {
-    static time_t last_utc_sec = 0;
-    static uint32_t last_utc_ms = 0u;
-    static int have_utc_latch = 0;
+    static time_t anchor_sec = 0;
+    static uint32_t anchor_ms = 0u;
+    static int have_anchor = 0;
     uint32_t ms;
 
     if (!ts)
@@ -125,14 +125,28 @@ int timespec_get(struct timespec *ts, int base) {
     ms = sys_ticks_ms();
     if (base == TIME_UTC) {
         time_t sec = rt_wall_seconds();
-        if (!have_utc_latch || sec != last_utc_sec) {
-            last_utc_sec = sec;
-            last_utc_ms = ms;
-            have_utc_latch = 1;
+        uint32_t elapsed;
+        time_t est;
+        uint32_t sub_ms;
+        if (!have_anchor) {
+            anchor_sec = sec;
+            anchor_ms = ms;
+            have_anchor = 1;
         }
-        uint32_t sub_ms = ms - last_utc_ms;
-        if (sub_ms > 999u)
+        elapsed = ms - anchor_ms;
+        est = anchor_sec + (time_t)(elapsed / 1000u);
+        if (sec > est || sec < est - 1) {
+            /* Re-anchor when the RTC second ticks ahead of our tick estimate
+             * (aligning sub-second phase once) or on a backwards wall jump. */
+            anchor_sec = sec;
+            anchor_ms = ms;
+            sub_ms = 0u;
+        } else if (sec < est) {
+            /* PIT slightly outpaced RTC by < 1 s: hold at 999 ms of `sec`. */
             sub_ms = 999u;
+        } else {
+            sub_ms = elapsed % 1000u;
+        }
         ts->tv_sec = sec;
         ts->tv_nsec = (long)sub_ms * 1000000L;
         return base;

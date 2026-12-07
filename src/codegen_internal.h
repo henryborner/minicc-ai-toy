@@ -137,6 +137,7 @@ void cg_gen_top_asms(CgGen *g);
 /* 64-bit (long long / unsigned long long) interface. */
 int cg_i64_type(Type *t);
 void cg_i64_gen_expr(CgGen *g, Node *n);
+void cg_i64_eval_to(CgGen *g, Node *n, Type *target);
 void cg_i64_eval_any(CgGen *g, Node *n);
 void cg_i64_gen_compare(CgGen *g, Node *n);
 void cg_i64_gen_not(CgGen *g, Node *n);

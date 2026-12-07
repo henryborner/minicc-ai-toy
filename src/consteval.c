@@ -248,8 +248,8 @@ static void ce_w_sub_mag(uint32_t *a, const uint32_t *b)
     ce_w_copy(a, r);
 }
 
-static void ce_w_divmod(uint32_t *q, uint32_t *r, const uint32_t *a,
-                        const uint32_t *b, int bits, int uns)
+static int ce_w_divmod(uint32_t *q, uint32_t *r, const uint32_t *a,
+                       const uint32_t *b, int bits, int uns)
 {
     uint32_t A[CC_BITINT_MAXWORDS];
     uint32_t B[CC_BITINT_MAXWORDS];
@@ -260,6 +260,8 @@ static void ce_w_divmod(uint32_t *q, uint32_t *r, const uint32_t *a,
     int negB = 0;
     int i;
     int nw = ce_w_nwords(bits);
+    if (nw > CC_BITINT_MAXWORDS)
+        nw = CC_BITINT_MAXWORDS;
 
     ce_w_copy(A, a);
     ce_w_copy(B, b);
@@ -286,7 +288,7 @@ static void ce_w_divmod(uint32_t *q, uint32_t *r, const uint32_t *a,
             ce_w_copy(q, Q);
         if (r)
             ce_w_copy(r, R);
-        return;
+        return 0;
     }
     for (i = bits - 1; i >= 0; i--) {
         int k;
@@ -311,6 +313,7 @@ static void ce_w_divmod(uint32_t *q, uint32_t *r, const uint32_t *a,
         ce_w_copy(q, Q);
     if (r)
         ce_w_copy(r, R);
+    return 1;
 }
 
 static void ce_w_shl(uint32_t *w, int shift, int bits)
@@ -657,10 +660,13 @@ static int ce_w_eval(CcState *cc, Node *n, uint32_t *w, int *uns)
             break;
         case OP_DIV:
         case OP_MOD:
-            if (n->op == OP_DIV)
-                ce_w_divmod(w, NULL, a, b, rbits, runs);
-            else
-                ce_w_divmod(NULL, w, a, b, rbits, runs);
+            if (n->op == OP_DIV) {
+                if (!ce_w_divmod(w, NULL, a, b, rbits, runs))
+                    return 0;
+            } else {
+                if (!ce_w_divmod(NULL, w, a, b, rbits, runs))
+                    return 0;
+            }
             break;
         case OP_AND:
             for (i = 0; i < CC_BITINT_MAXWORDS; i++)

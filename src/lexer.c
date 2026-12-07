@@ -394,8 +394,17 @@ Type *cc_type_array(CcState *cc, Type *base, int len)
     t->array_len = len;
     t->align = base ? base->align : 1;
     if (len >= 0 && base) {
-        t->size = base->size * len;
-        t->is_complete = base->is_complete ? 1u : 0u;
+        if (base->size > 0 && len > 0x7FFFFFFF / base->size) {
+            cc_error(cc, cc->cur_file ? cc->cur_file : "<input>",
+                     cc->cur_line ? cc->cur_line : 1,
+                     cc->cur_col ? cc->cur_col : 1,
+                     "array size overflow");
+            t->size = 0;
+            t->is_complete = 0;
+        } else {
+            t->size = base->size * len;
+            t->is_complete = base->is_complete ? 1u : 0u;
+        }
     } else {
         t->size = 0;
         t->is_complete = 0;
@@ -467,6 +476,10 @@ Type *cc_type_bitint(CcState *cc, int width, int is_unsigned)
 {
     Type *t = (Type *)cc_alloc(cc, (int)sizeof(Type));
 
+    if (width < 1)
+        width = 1;
+    if (width > CC_BITINT_MAXWIDTH)
+        width = CC_BITINT_MAXWIDTH;
     t->kind = TY_BITINT;
     t->bitint_width = width;
     t->is_unsigned = is_unsigned ? 1u : 0u;
@@ -514,6 +527,17 @@ Type *cc_type_atomic(CcState *cc, Type *base)
     t = (Type *)cc_alloc(cc, (int)sizeof(Type));
     *t = *base;
     t->is_atomic = 1;
+    t->qual_clones = NULL;
+    t->qual_clone_next = NULL;
+    if (base->kind == TY_STRUCT || base->kind == TY_UNION ||
+        base->kind == TY_ENUM) {
+        Type *owner = base->qual_owner ? base->qual_owner : base;
+        t->qual_owner = owner;
+        t->qual_clone_next = owner->qual_clones;
+        owner->qual_clones = t;
+    } else {
+        t->qual_owner = NULL;
+    }
     if (t->kind == TY_LLONG && t->align < 8)
         t->align = 8;
     return t;
@@ -1329,6 +1353,9 @@ static void lex_number(Lexer *L, TokenVec *out)
     int is_unsigned = 0;
     int is_llong = 0;
     int n_l = 0;
+    int n_u = 0;
+    int n_wb = 0;
+    int saw_l_gap = 0;
     int has_u = 0;
     int overflow = 0;
     uint64_t v = 0;
@@ -1426,30 +1453,43 @@ static void lex_number(Lexer *L, TokenVec *out)
         int c2 = lex_peek(L, 2);
         if ((c == 'u' || c == 'U') &&
             (c1 == 'w' || c1 == 'W') && (c2 == 'b' || c2 == 'B')) {
+            if (n_l > 0)
+                saw_l_gap = 1;
             has_u = 1;
+            n_u++;
             has_wb = 1;
+            n_wb++;
             lex_adv(L);
             lex_adv(L);
             lex_adv(L);
         } else if ((c == 'w' || c == 'W') && (c1 == 'b' || c1 == 'B')) {
+            if (n_l > 0)
+                saw_l_gap = 1;
             has_wb = 1;
+            n_wb++;
             lex_adv(L);
             lex_adv(L);
             if (lex_peek(L, 0) == 'u' || lex_peek(L, 0) == 'U') {
                 has_u = 1;
+                n_u++;
                 lex_adv(L);
             }
         } else if (c == 'u' || c == 'U') {
+            if (n_l > 0)
+                saw_l_gap = 1;
             has_u = 1;
+            n_u++;
             lex_adv(L);
         } else if (c == 'l' || c == 'L') {
+            if (saw_l_gap)
+                bad_num = 1;
             n_l++;
             lex_adv(L);
         } else {
             break;
         }
     }
-    if (n_l > 2 || (has_wb && n_l > 0)) {
+    if (n_l > 2 || n_u > 1 || n_wb > 1 || (has_wb && n_l > 0)) {
         /* Deferred pp-number diagnostics, see the bad_num field. */
         bad_num = 1;
     }
@@ -1611,17 +1651,27 @@ static void lex_float(Lexer *L, TokenVec *out)
         is_hex_lit = 1;
 
     if (is_hex_lit) {
+        int hex_digs = 0;
         lex_adv(L);
         lex_adv(L);
         while (is_hex(lex_peek(L, 0)) ||
-               src_sep_at(L->src, L->len, L->pos, 16))
+               src_sep_at(L->src, L->len, L->pos, 16)) {
+            if (is_hex(lex_peek(L, 0)))
+                hex_digs = 1;
             lex_adv(L);
+        }
         if (lex_peek(L, 0) == '.') {
             lex_adv(L);
             while (is_hex(lex_peek(L, 0)) ||
-                   src_sep_at(L->src, L->len, L->pos, 16))
+                   src_sep_at(L->src, L->len, L->pos, 16)) {
+                if (is_hex(lex_peek(L, 0)))
+                    hex_digs = 1;
                 lex_adv(L);
+            }
         }
+        if (!hex_digs)
+            lex_error(L, line, col,
+                      "hexadecimal floating constant requires hex digits");
         if (lex_peek(L, 0) == 'p' || lex_peek(L, 0) == 'P') {
             lex_adv(L);
             if (lex_peek(L, 0) == '+' || lex_peek(L, 0) == '-')
@@ -2006,8 +2056,24 @@ int cc_lex(CcState *cc, const char *file, const char *src, int len,
 
         if (c == '/' && lex_peek(&L, 1) == '/') {
             L.space = 1;
-            while (lex_peek(&L, 0) >= 0 && lex_peek(&L, 0) != '\n')
+            lex_adv(&L);
+            lex_adv(&L);
+            while (lex_peek(&L, 0) >= 0) {
+                int ch = lex_peek(&L, 0);
+                if (ch == '\\' &&
+                    (lex_peek(&L, 1) == '\n' ||
+                     (lex_peek(&L, 1) == '\r' && lex_peek(&L, 2) == '\n'))) {
+                    lex_adv(&L);
+                    if (lex_peek(&L, 0) == '\r')
+                        lex_adv(&L);
+                    if (lex_peek(&L, 0) == '\n')
+                        lex_adv(&L);
+                    continue;
+                }
+                if (ch == '\n')
+                    break;
                 lex_adv(&L);
+            }
             continue;
         }
 

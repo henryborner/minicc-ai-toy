@@ -144,7 +144,7 @@ int cg_i64_type(Type *t)
 /* Materialize any scalar expression as a 64-bit value in EDX:EAX, honouring
  * the signedness of `target` (so `double -> unsigned long long` and `_BitInt`
  * targets convert correctly). */
-static void i64_eval_to(CgGen *g, Node *n, Type *target)
+void cg_i64_eval_to(CgGen *g, Node *n, Type *target)
 {
     Type *dst = target;
 
@@ -192,7 +192,7 @@ static void i64_eval_to(CgGen *g, Node *n, Type *target)
 /* Materialize any scalar expression as a 64-bit value in EDX:EAX. */
 void cg_i64_eval_any(CgGen *g, Node *n)
 {
-    i64_eval_to(g, n, g->cc->ty_llong);
+    cg_i64_eval_to(g, n, g->cc->ty_llong);
 }
 
 /* ------------------------------------------------------------------ */
@@ -560,7 +560,7 @@ static void i64_gen_bf_assign(CgGen *g, Node *n)
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
         emit8(g, 0x50);             /* push eax (address) */
-        cg_i64_eval_any(g, n->rhs);
+        cg_i64_eval_to(g, n->rhs, m->type);
         emit8(g, 0x59);             /* pop ecx */
         cg_bf_store_unit(g, m);
         return;
@@ -591,7 +591,7 @@ static void i64_gen_assign(CgGen *g, Node *n)
             emit_mov_ebp_disp_eax(g, n->assign_off);
         else
             emit8(g, 0x50);         /* push eax (address) */
-        i64_eval_to(g, n->rhs, n->type);
+        cg_i64_eval_to(g, n->rhs, n->type);
         if (n->assign_off)
             i64_mov_ecx_ebp(g, n->assign_off);
         else
@@ -606,7 +606,7 @@ static void i64_gen_assign(CgGen *g, Node *n)
     i64_mov_ecx_eax(g);
     i64_load_ecx(g);                /* old value in EDX:EAX */
     i64_push_edx_eax(g);            /* lhs on stack */
-    i64_eval_to(g, n->rhs, n->type); /* rhs in EDX:EAX */
+    cg_i64_eval_to(g, n->rhs, n->type); /* rhs in EDX:EAX */
     i64_binop_stack(g, i64_base_op(n->op), n->type, n);
     emit8(g, 0x59);                 /* pop ecx (address) */
     cg_bitint_norm(g, n->type);
