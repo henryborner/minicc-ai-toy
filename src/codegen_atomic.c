@@ -273,10 +273,45 @@ static void at_eval_addr(CgGen *g, Node *obj, int obj_is_ptr)
         cg_gen_addr(g, obj);
 }
 
+static void at_eval_bits(CgGen *g, Node *val, Type *vt);
+
 /* 1/2/4-byte fetch_add / fetch_sub / compound add / inc / dec. */
 static void at_addsub32(CgGen *g, Node *obj, int obj_is_ptr, Node *val,
                         long const_delta, Type *vt, int sub, int want_new)
 {
+    if (vt && vt->kind == TY_BITINT && vt->bitint_width < vt->size * 8) {
+        int top;
+        at_eval_addr(g, obj, obj_is_ptr);
+        at_push_eax(g);
+        if (val) {
+            at_eval_bits(g, val, vt);
+        } else {
+            at_mov_eax_imm(g, (unsigned int)const_delta);
+        }
+        if (sub)
+            at_neg_eax(g);
+        at_push_eax(g);                          /* delta at [esp] */
+        at_mov_ecx_esp_disp(g, 4);               /* ecx = address */
+        top = cg_new_label(g);
+        cg_place_label(g, top);
+        cg_load_ecx(g, vt);                      /* eax = old (normalized) */
+        at_mov_edx_eax(g);                       /* edx = old */
+        emit8(g, 0x03);
+        emit8(g, 0x14);
+        emit8(g, 0x24);                          /* add edx, [esp] */
+        emit8(g, 0x92);                          /* xchg eax, edx */
+        cg_bitint_norm(g, vt);                   /* normalize new in EAX */
+        emit8(g, 0x92);                          /* xchg eax, edx (EAX=old, EDX=new) */
+        at_cmpxchg_ecx(g, vt);
+        emit_jcc_label(g, 0x5, top);             /* jne retry */
+        if (want_new) {
+            emit8(g, 0x89);
+            emit8(g, 0xD0);                      /* mov eax, edx */
+        }
+        at_add_esp_imm(g, 8);
+        at_extend(g, vt);
+        return;
+    }
     at_eval_addr(g, obj, obj_is_ptr);
     at_push_eax(g);
     if (val) {
@@ -307,8 +342,7 @@ static void at_bitwise32(CgGen *g, Node *obj, int obj_is_ptr, Node *val,
 
     at_eval_addr(g, obj, obj_is_ptr);
     at_push_eax(g);                              /* address */
-    cg_gen_expr(g, val);
-    cg_convert_to(g, vt, val->type);
+    at_eval_bits(g, val, vt);
     at_push_eax(g);                              /* operand at [esp] */
     at_mov_ecx_esp_disp(g, 4);                   /* ecx = address */
     top = cg_new_label(g);
@@ -328,22 +362,16 @@ static void at_bitwise32(CgGen *g, Node *obj, int obj_is_ptr, Node *val,
         emit8(g, 0x14);
         emit8(g, 0x24);                          /* xor edx, [esp] */
     }
+    if (vt && vt->kind == TY_BITINT && vt->bitint_width < vt->size * 8) {
+        emit8(g, 0x92);                          /* xchg eax, edx */
+        cg_bitint_norm(g, vt);
+        emit8(g, 0x92);                          /* xchg eax, edx */
+    }
     at_cmpxchg_ecx(g, vt);
     emit_jcc_label(g, 0x5, top);                 /* jne retry */
     if (want_new) {
-        if (op == OP_AND) {
-            emit8(g, 0x23);
-            emit8(g, 0x04);
-            emit8(g, 0x24);                      /* and eax, [esp] */
-        } else if (op == OP_OR) {
-            emit8(g, 0x0B);
-            emit8(g, 0x04);
-            emit8(g, 0x24);                      /* or eax, [esp] */
-        } else {
-            emit8(g, 0x33);
-            emit8(g, 0x04);
-            emit8(g, 0x24);                      /* xor eax, [esp] */
-        }
+        emit8(g, 0x89);
+        emit8(g, 0xD0);                          /* mov eax, edx */
     }
     at_add_esp_imm(g, 8);
     at_extend(g, vt);
@@ -352,7 +380,7 @@ static void at_bitwise32(CgGen *g, Node *obj, int obj_is_ptr, Node *val,
 /* 64-bit CAS loop.  op is 0=add, 1=sub, 2=and, 3=or, 4=xor.  The delta is
  * pushed as [esp]=lo, [esp+4]=hi before the loop.  On success EDX:EAX holds
  * the old value (or the new value when want_new is set). */
-static void at_cas64_loop(CgGen *g, int op, int want_new)
+static void at_cas64_loop(CgGen *g, int op, Type *vt, int want_new)
 {
     int top = cg_new_label(g);
 
@@ -407,6 +435,19 @@ static void at_cas64_loop(CgGen *g, int op, int want_new)
         emit8(g, 0x04);
         break;
     }
+    if (vt && vt->kind == TY_BITINT && vt->bitint_width > 32 &&
+        vt->bitint_width < 64) {
+        int w = vt->bitint_width;
+        if (vt->is_unsigned) {
+            emit8(g, 0x81);
+            emit8(g, 0xE1);                      /* and ecx, imm32 */
+            emit32(g, ((unsigned int)1 << (w - 32)) - 1u);
+        } else {
+            int sh = 64 - w;
+            emit8(g, 0xC1); emit8(g, 0xE1); emit8(g, (unsigned int)sh); /* shl ecx, sh */
+            emit8(g, 0xC1); emit8(g, 0xF9); emit8(g, (unsigned int)sh); /* sar ecx, sh */
+        }
+    }
     at_cmpxchg8b_edi(g);
     emit_jcc_label(g, 0x5, top);                 /* jne retry */
     if (want_new) {
@@ -425,7 +466,7 @@ static void at_rmw64(CgGen *g, Node *obj, int obj_is_ptr, Node *val,
     at_save_callee64(g);
     at_mov_edi_eax(g);
     if (val) {
-        cg_i64_eval_any(g, val);
+        cg_i64_eval_to(g, val, vt);
     } else {
         emit8(g, 0xB8);
         emit32(g, (unsigned int)clo);
@@ -434,10 +475,9 @@ static void at_rmw64(CgGen *g, Node *obj, int obj_is_ptr, Node *val,
     }
     at_push_edx(g);
     at_push_eax(g);                              /* delta at [esp] */
-    at_cas64_loop(g, op, want_new);
+    at_cas64_loop(g, op, vt, want_new);
     at_add_esp_imm(g, 8);
     at_restore_callee64(g);
-    (void)vt;
 }
 
 /* 64-bit store / exchange.  EDI = address, value is in EDX:EAX on entry to
@@ -632,6 +672,8 @@ static void at_eval_bits(CgGen *g, Node *val, Type *vt)
         cg_gen_expr(g, val);
         cg_convert_to(g, vt, val ? val->type : NULL);
     }
+    if (vt && vt->kind == TY_BITINT)
+        cg_bitint_norm(g, vt);
 }
 
 /* ------------------------------------------------------------------ */
@@ -651,11 +693,15 @@ void cg_gen_atomic_load(CgGen *g, Node *n)
         at_restore_callee64(g);
         if (cg_fp_type(vt))
             at_gp_to_st0(g, vt);
+        else if (vt && vt->kind == TY_BITINT)
+            cg_bitint_norm(g, vt);
         return;
     }
     cg_gen_addr(g, n);
     at_mov_ecx_eax(g);
     cg_load_ecx(g, vt);
+    if (vt && vt->kind == TY_BITINT)
+        cg_bitint_norm(g, vt);
     (void)saved;
 }
 
@@ -798,10 +844,14 @@ void cg_gen_atomic_expr(CgGen *g, Node *n)
             at_restore_callee64(g);
             if (cg_fp_type(vt))
                 at_gp_to_st0(g, vt);
+            else if (vt && vt->kind == TY_BITINT)
+                cg_bitint_norm(g, vt);
         } else {
             at_eval_addr(g, obj, 1);
             at_mov_ecx_eax(g);
             cg_load_ecx(g, vt);
+            if (vt && vt->kind == TY_BITINT)
+                cg_bitint_norm(g, vt);
         }
         return;
 

@@ -306,7 +306,9 @@ static int test_stdlib_stdio(void *hf, void *hs, int iters) {
     typedef long long (*strtoll_fn)(const char *, char **, int);
     typedef unsigned long long (*strtoull_fn)(const char *, char **, int);
     typedef double (*strtod_fn)(const char *, char **);
-    typedef lldiv_t (*lldiv_fn)(long long, long long);
+    /* MiniCC's lldiv uses caller-cleans cdecl (plain `ret`, not SysV `ret $4`),
+     * which matches `void (*)(lldiv_t *out, long long a, long long b)`. */
+    typedef void (*lldiv_fn)(lldiv_t *, long long, long long);
     typedef void (*qsort_fn)(void *, size_t, size_t, int (*)(const void *, const void *));
     typedef int (*snprintf_fn)(char *, size_t, const char *, ...);
     typedef int (*sscanf_fn)(const char *, const char *, ...);
@@ -336,7 +338,8 @@ static int test_stdlib_stdio(void *hf, void *hs, int iters) {
             if (b == 0) b = 1;
             if (a == LLONG_MIN && b == -1) b = -2;
             lldiv_t r1 = lldiv(a, b);
-            lldiv_t r2 = f_lldiv(a, b);
+            lldiv_t r2;
+            f_lldiv(&r2, a, b);
             if (r1.quot != r2.quot || r1.rem != r2.rem) {
                 fprintf(stderr, "RT_BUG lldiv(%lld, %lld) ref=(%lld,%lld) got=(%lld,%lld)\n",
                         a, b, r1.quot, r1.rem, r2.quot, r2.rem);

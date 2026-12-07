@@ -173,6 +173,7 @@ void cg_i64_eval_to(CgGen *g, Node *n, Type *target)
     }
     if (cg_i64_type(n->type)) {
         cg_i64_gen_expr(g, n);
+        cg_bitint_norm(g, dst);
         return;
     }
     if (cg_fp_type(n->type)) {
@@ -187,6 +188,7 @@ void cg_i64_eval_to(CgGen *g, Node *n, Type *target)
     } else {
         emit8(g, 0x99);         /* cdq */
     }
+    cg_bitint_norm(g, dst);
 }
 
 /* Materialize any scalar expression as a 64-bit value in EDX:EAX. */

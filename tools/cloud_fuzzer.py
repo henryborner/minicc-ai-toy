@@ -92,11 +92,11 @@ MAX_EMBED_TOTAL = 20000
 ASM_FUNCS_PER_PROGRAM = 5
 CSMITH_SHARE = 0.75
 ALL_SHARES = (
-    ("csmith", 0.18),
+    ("csmith", 0.14),
     ("csmith-c23", 0.20),
-    ("c23", 0.24),
+    ("c23", 0.26),
     ("asm", 0.12),
-    ("fuzz", 0.16),
+    ("fuzz", 0.18),
     ("rt", 0.10),
 )
 FAMILIES = ("csmith", "csmith-c23", "c23", "asm", "fuzz", "rt")
@@ -195,18 +195,43 @@ def is_sanitizer_crash(returncode, output):
 
 
 def pick_csmith_flags(rng: random.Random) -> tuple[list[str], bool]:
-    """Randomize Csmith generator flags per seed for broad coverage.
+    """Randomize Csmith generator flags per seed for broad + high-pressure coverage.
 
     Returns (flags, rewrite_packed).
     """
-    max_funcs = str(rng.choice((4, 5, 6, 7, 8)))
-    max_depth = str(rng.choice((2, 3, 4, 5)))
-    max_expr = str(rng.choice((5, 6, 8, 9)))
-    flags = [
-        "--max-funcs", max_funcs,
-        "--max-block-depth", max_depth,
-        "--max-expr-complexity", max_expr,
-    ]
+    extreme = rng.random() < 0.30
+    if extreme:
+        # High-pressure C99 profile (fast generation, heavy backend stress):
+        # more funcs, deeper pointers/structs, 3D arrays, and inline functions.
+        max_funcs = str(rng.choice((10, 12, 14)))
+        max_depth = str(rng.choice((3, 4, 5)))
+        max_expr = str(rng.choice((6, 8)))
+        flags = [
+            "--max-funcs", max_funcs,
+            "--max-block-depth", max_depth,
+            "--max-block-size", str(rng.choice((5, 6))),
+            "--max-expr-complexity", max_expr,
+            "--max-pointer-depth", str(rng.choice((3, 4))),
+            "--max-array-dim", str(rng.choice((2, 3))),
+            "--max-array-len-per-dim", str(rng.choice((5, 8))),
+            "--max-struct-nested-level", str(rng.choice((3, 4))),
+            "--max-struct-fields", str(rng.choice((10, 14, 16))),
+        ]
+        if rng.random() < 0.50:
+            flags.append("--inline-function")
+    else:
+        max_funcs = str(rng.choice((4, 5, 6, 7, 8)))
+        max_depth = str(rng.choice((2, 3, 4, 5)))
+        max_expr = str(rng.choice((5, 6, 8, 9)))
+        flags = [
+            "--max-funcs", max_funcs,
+            "--max-block-depth", max_depth,
+            "--max-expr-complexity", max_expr,
+        ]
+        if rng.random() < 0.30:
+            flags.extend(["--max-struct-fields", str(rng.choice((6, 10, 14)))])
+        if rng.random() < 0.25:
+            flags.append("--inline-function")
     # Enable --packed-struct on 40% of seeds (rewritten to __attribute__((packed)))!
     use_packed = rng.random() < 0.40
     flags.append("--packed-struct" if use_packed else "--no-packed-struct")
@@ -217,8 +242,6 @@ def pick_csmith_flags(rng: random.Random) -> tuple[list[str], bool]:
         flags.append("--paranoid")
     if rng.random() < 0.20:
         flags.append("--no-volatiles")
-    if rng.random() < 0.30:
-        flags.extend(["--max-struct-fields", str(rng.choice((6, 10, 14)))])
     return flags, use_packed
 
 

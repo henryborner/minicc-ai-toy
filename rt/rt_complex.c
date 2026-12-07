@@ -71,6 +71,11 @@ static void cx_exp(double ar, double ai, double *re, double *im)
     double c;
     double s;
 
+    if (isinf(ar) && ar < 0.0) {
+        *re = 0.0;
+        *im = 0.0;
+        return;
+    }
     if (ai == 0.0) {
         *re = exp(ar);
         *im = copysign(0.0, ai);
@@ -270,7 +275,7 @@ void impl_ctan(double ar, double ai, double *out)
     double tmp[2];
 
     if (isnan(ar)) {
-        out[0] = NAN;
+        out[0] = isinf(ai) ? 0.0 : NAN;
         out[1] = isinf(ai) ? copysign(1.0, ai) : NAN;
         return;
     }
@@ -391,6 +396,18 @@ void impl_casinh(double ar, double ai, double *out)
     if (ar > 1e150 || ai > 1e150 || ai < -1e150) {
         cx_log(ar, ai, &out[0], &out[1]);
         out[0] += M_LN2;
+        return;
+    }
+    /* Near the branch points (0, +/-i) and inside (-i, i), clog(z + csqrt(z*z+1))
+     * suffers catastrophic cancellation when ar is tiny. */
+    if (ar <= 1e-5 && fabs(ai) < 0.99) {
+        out[0] = ar / sqrt(1.0 - ai * ai);
+        out[1] = asin(ai);
+        return;
+    }
+    if (ar <= 1e-8 && fabs(ai) == 1.0) {
+        out[0] = sqrt(ar);
+        out[1] = copysign(1.57079632679489661923, ai);
         return;
     }
     /* clog(z + csqrt(z*z + 1)) */
