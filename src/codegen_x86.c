@@ -863,13 +863,33 @@ static int promoted_unsigned(Type *t)
 
 static int cmp_unsigned(Node *n)
 {
+    Type *lt;
+    Type *rt;
+
     if (!n)
         return 0;
-    if (type_is_pointerish(n->lhs ? n->lhs->type : NULL) ||
-        type_is_pointerish(n->rhs ? n->rhs->type : NULL))
+    lt = n->lhs ? n->lhs->type : NULL;
+    rt = n->rhs ? n->rhs->type : NULL;
+    if (type_is_pointerish(lt) || type_is_pointerish(rt))
         return 1;
-    return promoted_unsigned(n->lhs ? n->lhs->type : NULL) ||
-           promoted_unsigned(n->rhs ? n->rhs->type : NULL);
+    if (n->cast_ty && (n->cast_ty->kind == TY_BITINT ||
+                       (lt && lt->kind == TY_BITINT) ||
+                       (rt && rt->kind == TY_BITINT)))
+        return n->cast_ty->is_unsigned ? 1 : 0;
+    if ((lt && lt->kind == TY_BITINT) || (rt && rt->kind == TY_BITINT)) {
+        int lw = (lt && lt->kind == TY_BITINT) ? lt->bitint_width : 32;
+        int rw = (rt && rt->kind == TY_BITINT) ? rt->bitint_width : 32;
+        int lu = (lt && lt->kind == TY_BITINT) ? (lt->is_unsigned ? 1 : 0)
+                                               : promoted_unsigned(lt);
+        int ru = (rt && rt->kind == TY_BITINT) ? (rt->is_unsigned ? 1 : 0)
+                                               : promoted_unsigned(rt);
+        if (lw > rw)
+            return lu;
+        if (rw > lw)
+            return ru;
+        return lu || ru;
+    }
+    return promoted_unsigned(lt) || promoted_unsigned(rt);
 }
 
 /* ------------------------------------------------------------------ */

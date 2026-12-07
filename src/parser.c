@@ -3714,8 +3714,8 @@ static void bi_prepare_bin(Parser *p, Node *n, Token *tok)
 
     if (!p->func || !n)
         return;
-    lt = n->lhs ? n->lhs->type : NULL;
-    rt = n->rhs ? n->rhs->type : NULL;
+    lt = strip_atomic(p->cc, n->lhs ? n->lhs->type : NULL);
+    rt = strip_atomic(p->cc, n->rhs ? n->rhs->type : NULL);
     is_cmp = (n->op == OP_EQ || n->op == OP_NE || n->op == OP_LT ||
               n->op == OP_LE || n->op == OP_GT || n->op == OP_GE);
     if (is_cmp && lt && rt && cc_is_integer(lt) && cc_is_integer(rt) &&
@@ -3748,8 +3748,8 @@ static void cx_prepare_bin(Parser *p, Node *n, Token *tok)
     (void)tok;
     if (!p->func || !n)
         return;
-    lt = n->lhs ? n->lhs->type : NULL;
-    rt = n->rhs ? n->rhs->type : NULL;
+    lt = strip_atomic(p->cc, n->lhs ? n->lhs->type : NULL);
+    rt = strip_atomic(p->cc, n->rhs ? n->rhs->type : NULL);
     is_cmp = (n->op == OP_EQ || n->op == OP_NE || n->op == OP_LT ||
               n->op == OP_LE || n->op == OP_GT || n->op == OP_GE);
     if (!cc_is_complex(lt) && !cc_is_complex(rt))
