@@ -446,7 +446,7 @@ void cg_bi_gen_compare(CgGen *g, Node *n)
 
     if (!n || !n->lhs || !n->rhs)
         return;
-    ot = n->lhs->type;
+    ot = n->cast_ty ? n->cast_ty : n->lhs->type;
     uns = (ot && ot->is_unsigned) ? 1 : 0;
     cg_bi_gen_expr(g, n->lhs);
     emit_push_eax(g);

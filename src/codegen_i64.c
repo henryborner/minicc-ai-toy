@@ -230,61 +230,6 @@ void cg_test_truth(CgGen *g, Type *t)
 /* 64-bit comparison                                                   */
 /* ------------------------------------------------------------------ */
 
-static int i64_int_width(Type *t)
-{
-    if (!t)
-        return 32;
-    if (t->kind == TY_BOOL)
-        return 1;
-    if (t->kind == TY_BITINT)
-        return t->bitint_width;
-    if (t->kind == TY_ENUM) {
-        if (t->has_fixed_under && t->enum_under)
-            return i64_int_width(t->enum_under);
-        return t->size == 8 ? 64 : 32;
-    }
-    if (t->kind == TY_LLONG || t->size == 8)
-        return 64;
-    return 32;
-}
-
-/* ISO C23 6.3.1.8 common integer type for a 64-bit comparison. */
-static Type *i64_cmp_type(CcState *cc, Node *n)
-{
-    Type *lt;
-    Type *rt;
-    int lw;
-    int rw;
-    int lu;
-    int ru;
-
-    if (n && n->cast_ty && cg_i64_type(n->cast_ty))
-        return n->cast_ty;
-    lt = n && n->lhs ? n->lhs->type : NULL;
-    rt = n && n->rhs ? n->rhs->type : NULL;
-    lw = i64_int_width(lt);
-    rw = i64_int_width(rt);
-    lu = (lt && lt->is_unsigned && (lt->kind == TY_BITINT || lw >= 32)) ? 1 : 0;
-    ru = (rt && rt->is_unsigned && (rt->kind == TY_BITINT || rw >= 32)) ? 1 : 0;
-
-    if (lw > rw)
-        return (lt && lt->kind == TY_BITINT && lw < 64)
-                   ? lt
-                   : (lu ? cc->ty_ullong : cc->ty_llong);
-    if (rw > lw)
-        return (rt && rt->kind == TY_BITINT && rw < 64)
-                   ? rt
-                   : (ru ? cc->ty_ullong : cc->ty_llong);
-    if (lw > 32 && lw < 64) {
-        if (lu && lt && lt->kind == TY_BITINT)
-            return lt;
-        if (ru && rt && rt->kind == TY_BITINT)
-            return rt;
-        return (lt && lt->kind == TY_BITINT) ? lt : rt;
-    }
-    return (lu || ru) ? cc->ty_ullong : cc->ty_llong;
-}
-
 /* Emit an unsigned low-word conditional jump to `label`. */
 static void i64_jcc_low(CgGen *g, Op op, int label)
 {
@@ -306,8 +251,8 @@ static void i64_jcc_low(CgGen *g, Op op, int label)
 
 void cg_i64_gen_compare(CgGen *g, Node *n)
 {
-    Type *cmp_ty = i64_cmp_type(g->cc, n);
-    int uns = (cmp_ty && cmp_ty->is_unsigned) ? 1 : 0;
+    Type *cmp_ty = n->cast_ty ? n->cast_ty : g->cc->ty_llong;
+    int uns = cmp_ty->is_unsigned ? 1 : 0;
     int true_lab = cg_new_label(g);
     int false_lab = cg_new_label(g);
     int end_lab = cg_new_label(g);
@@ -647,8 +592,7 @@ static void i64_gen_bf_assign(CgGen *g, Node *n)
 
     {
         Op bop = i64_base_op(n->op);
-        Type *op_ty = (bop != OP_SHL && bop != OP_SHR && n->cast_ty &&
-                       cg_i64_type(n->cast_ty))
+        Type *op_ty = (n->cast_ty && cg_i64_type(n->cast_ty))
                           ? n->cast_ty
                           : n->type;
         cg_gen_addr(g, n->lhs);
@@ -729,8 +673,7 @@ static void i64_gen_assign(CgGen *g, Node *n)
 
     {
         Op bop = i64_base_op(n->op);
-        Type *op_ty = (bop != OP_SHL && bop != OP_SHR && n->cast_ty &&
-                       cg_i64_type(n->cast_ty))
+        Type *op_ty = (n->cast_ty && cg_i64_type(n->cast_ty))
                           ? n->cast_ty
                           : n->type;
         cg_gen_addr(g, n->lhs);

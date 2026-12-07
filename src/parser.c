@@ -3720,7 +3720,8 @@ static void bi_prepare_bin(Parser *p, Node *n, Token *tok)
               n->op == OP_LE || n->op == OP_GT || n->op == OP_GE);
     if (is_cmp && lt && rt && cc_is_integer(lt) && cc_is_integer(rt) &&
         (lt->kind == TY_BITINT || rt->kind == TY_BITINT)) {
-        Type *common = usual_arith(p->cc, lt, rt);
+        /* `make_bin_raw` already stored the ISO C23 common type. */
+        Type *common = n->cast_ty ? n->cast_ty : usual_arith(p->cc, lt, rt);
         if (common) {
             n->cast_ty = common;
             n->lhs = make_cast_node(p, n->lhs, common, tok);
@@ -3755,7 +3756,8 @@ static void cx_prepare_bin(Parser *p, Node *n, Token *tok)
     if (!cc_is_complex(lt) && !cc_is_complex(rt))
         return;
     if (is_cmp) {
-        Type *common = usual_arith(p->cc, lt, rt);
+        /* `make_bin_raw` already stored the ISO C23 common type. */
+        Type *common = n->cast_ty ? n->cast_ty : usual_arith(p->cc, lt, rt);
         if (common && cc_is_complex(common)) {
             n->cast_ty = common;
             n->cx_tmp1 = alloc_temp(p, common->size, common->align);
@@ -3922,8 +3924,20 @@ static Node *make_bin_raw(Parser *p, Op op, Node *l, Node *r, Token *tok)
                 if (!is_null_const(l))
                     perrf(p, tok, "comparison between pointer and integer");
             }
+            /* Single source of truth: pointer-ish comparisons carry the
+             * pointer type (both operands of a pointer comparison have the
+             * same representation); a pure `nullptr`/`nullptr` comparison
+             * falls back to `unsigned long` so the backend still sees a
+             * pointer-sized operation type. */
+            n->cast_ty = lp ? lt : (rp ? rt : p->cc->ty_ulong);
         } else if (!cc_is_arith(lt) || !cc_is_arith(rt)) {
             perrf(p, tok, "invalid operands to comparison");
+            n->cast_ty = p->cc->ty_int;
+        } else {
+            /* ISO C23 6.3.1.8: every arithmetic comparison uses the usual
+             * arithmetic type of its (decayed, atomic-stripped) operands,
+             * including enums, bit-fields, `_BitInt`, float and `_Complex`. */
+            n->cast_ty = usual_arith(p->cc, lt, rt);
         }
         if ((cc_is_complex(lt) || cc_is_complex(rt)) &&
             op != OP_EQ && op != OP_NE) {
@@ -4079,22 +4093,32 @@ static Node *make_assign_raw(Parser *p, Op op, Node *lhs, Node *rhs, Token *tok)
     }
 
     {
-        Type *lt = cc_decay(p->cc, lhs->type);
-        Type *rt = cc_decay(p->cc, rhs->type);
+        Type *lt = strip_atomic(p->cc, cc_decay(p->cc, lhs->type));
+        Type *rt = strip_atomic(p->cc, cc_decay(p->cc, rhs->type));
         if (lt->kind == TY_PTR) {
             if (op != OP_ADD_ASSIGN && op != OP_SUB_ASSIGN)
                 perrf(p, tok, "invalid pointer compound assignment");
             else if (!cc_is_integer(rt))
                 perrf(p, tok, "pointer compound assignment needs an integer");
+            /* Pointer `+=` / `-=`: the operation type is the pointer. */
+            n->cast_ty = lt;
         } else if (!cc_is_arith(lt) || !cc_is_arith(rt)) {
             perrf(p, tok, "invalid operands to compound assignment");
-        } else if ((op == OP_MOD_ASSIGN || op == OP_AND_ASSIGN ||
-                    op == OP_OR_ASSIGN || op == OP_XOR_ASSIGN ||
-                    op == OP_SHL_ASSIGN || op == OP_SHR_ASSIGN) &&
-                   (cc_is_float(lt) || cc_is_float(rt))) {
-            perrf(p, tok, "compound assignment requires integer operands, not floating-point");
-        } else if (op != OP_SHL_ASSIGN && op != OP_SHR_ASSIGN) {
-            n->cast_ty = usual_arith(p->cc, lt, rt);
+            n->cast_ty = p->cc->ty_int;
+        } else {
+            if ((op == OP_MOD_ASSIGN || op == OP_AND_ASSIGN ||
+                 op == OP_OR_ASSIGN || op == OP_XOR_ASSIGN ||
+                 op == OP_SHL_ASSIGN || op == OP_SHR_ASSIGN) &&
+                (cc_is_float(lt) || cc_is_float(rt)))
+                perrf(p, tok, "compound assignment requires integer operands, not floating-point");
+            if (op == OP_SHL_ASSIGN || op == OP_SHR_ASSIGN) {
+                /* ISO C23: the shift result type is the promoted LHS;
+                 * `_BitInt` does not undergo the integer promotions. */
+                n->cast_ty = (lt->kind == TY_BITINT) ? lt
+                                                     : promote_int(p->cc, lt);
+            } else {
+                n->cast_ty = usual_arith(p->cc, lt, rt);
+            }
         }
     }
     return n;

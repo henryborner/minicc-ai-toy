@@ -835,61 +835,12 @@ static Type *child_type(Type *t, int index)
     return NULL;
 }
 
-static int promoted_unsigned(Type *t)
-{
-    if (!t)
-        return 0;
-    /* ISO C 6.3.1.1(2): a bit-field's promoted signedness depends on its
-     * declared width, not only on the declared type. */
-    if (t->bitfield_width > 0 && t->kind != TY_BITINT) {
-        int w = t->bitfield_width;
-        if (w > 32)
-            return t->is_unsigned ? 1 : 0;
-        return (w >= 32 && t->is_unsigned) ? 1 : 0;
-    }
-    switch (t->kind) {
-    case TY_BOOL:
-    case TY_CHAR:
-    case TY_SHORT:
-        return 0;
-    case TY_ENUM:
-        /* Fixed enums narrower than int promote to signed int; 4/8-byte
-         * enums keep their underlying signedness (M10a). */
-        return (t->size >= 4 && t->is_unsigned) ? 1 : 0;
-    default:
-        return t->is_unsigned ? 1 : 0;
-    }
-}
-
 static int cmp_unsigned(Node *n)
 {
-    Type *lt;
-    Type *rt;
-
-    if (!n)
+    Type *ct = n ? n->cast_ty : NULL;
+    if (!ct)
         return 0;
-    lt = n->lhs ? n->lhs->type : NULL;
-    rt = n->rhs ? n->rhs->type : NULL;
-    if (type_is_pointerish(lt) || type_is_pointerish(rt))
-        return 1;
-    if (n->cast_ty && (n->cast_ty->kind == TY_BITINT ||
-                       (lt && lt->kind == TY_BITINT) ||
-                       (rt && rt->kind == TY_BITINT)))
-        return n->cast_ty->is_unsigned ? 1 : 0;
-    if ((lt && lt->kind == TY_BITINT) || (rt && rt->kind == TY_BITINT)) {
-        int lw = (lt && lt->kind == TY_BITINT) ? lt->bitint_width : 32;
-        int rw = (rt && rt->kind == TY_BITINT) ? rt->bitint_width : 32;
-        int lu = (lt && lt->kind == TY_BITINT) ? (lt->is_unsigned ? 1 : 0)
-                                               : promoted_unsigned(lt);
-        int ru = (rt && rt->kind == TY_BITINT) ? (rt->is_unsigned ? 1 : 0)
-                                               : promoted_unsigned(rt);
-        if (lw > rw)
-            return lu;
-        if (rw > lw)
-            return ru;
-        return lu || ru;
-    }
-    return promoted_unsigned(lt) || promoted_unsigned(rt);
+    return (type_is_pointerish(ct) || ct->is_unsigned) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -3270,19 +3221,25 @@ void cg_gen_expr(CgGen *g, Node *n)
         return;
 
     case ND_BIN:
-        if ((n->op == OP_EQ || n->op == OP_NE || n->op == OP_LT ||
-             n->op == OP_LE || n->op == OP_GT || n->op == OP_GE) &&
-            (cc_bitint_wide(n->lhs ? n->lhs->type : NULL) ||
-             cc_bitint_wide(n->rhs ? n->rhs->type : NULL))) {
-            cg_bi_gen_compare(g, n);
-            return;
-        }
-        if ((n->op == OP_EQ || n->op == OP_NE || n->op == OP_LT ||
-             n->op == OP_LE || n->op == OP_GT || n->op == OP_GE) &&
-            (cg_fp_type(n->lhs ? n->lhs->type : NULL) ||
-             cg_fp_type(n->rhs ? n->rhs->type : NULL))) {
-            cg_fp_gen_compare(g, n);
-            return;
+        if (n->op == OP_EQ || n->op == OP_NE || n->op == OP_LT ||
+            n->op == OP_LE || n->op == OP_GT || n->op == OP_GE) {
+            Type *ct = n->cast_ty;
+            if (ct && cg_cx_type(ct)) {
+                cg_cx_gen_compare(g, n);
+                return;
+            }
+            if (ct && cc_bitint_wide(ct)) {
+                cg_bi_gen_compare(g, n);
+                return;
+            }
+            if (ct && cg_fp_type(ct)) {
+                cg_fp_gen_compare(g, n);
+                return;
+            }
+            if (ct && cg_i64_type(ct)) {
+                cg_i64_gen_compare(g, n);
+                return;
+            }
         }
         if (n->op == OP_LAND || n->op == OP_LOR) {
             int short_lab = cg_new_label(g);
@@ -3305,13 +3262,6 @@ void cg_gen_expr(CgGen *g, Node *n)
             else
                 emit_mov_eax_imm(g, 1);
             cg_place_label(g, end_lab);
-            return;
-        }
-        if ((n->op == OP_EQ || n->op == OP_NE || n->op == OP_LT ||
-             n->op == OP_LE || n->op == OP_GT || n->op == OP_GE) &&
-            (cg_i64_type(n->lhs ? n->lhs->type : NULL) ||
-             cg_i64_type(n->rhs ? n->rhs->type : NULL))) {
-            cg_i64_gen_compare(g, n);
             return;
         }
         if (cg_gen_bin_opt(g, n))
