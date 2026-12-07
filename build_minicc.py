@@ -404,7 +404,7 @@ RT_CFLAGS = [
     "--target=i386-unknown-none-elf",
     "-m32",
     "-march=i586",
-    "-Os",
+    "-Oz",
     "-std=c11",
     "-ffreestanding",
     "-fno-builtin",

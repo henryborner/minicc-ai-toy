@@ -140,30 +140,27 @@ static double cx_mul_half_exp(double trig, double ay)
     return (0.5 * trig * half) * half;
 }
 
+static void cx_sinh(double ar, double ai, double *re, double *im);
+static void cx_cosh(double ar, double ai, double *re, double *im);
+
 static void cx_sin(double ar, double ai, double *re, double *im)
 {
-    double ay = fabs(ai);
-
-    if (ay > 709.0 && ay < 1420.0) {
-        *re = cx_mul_half_exp(sin(ar), ay);
-        *im = cx_mul_half_exp(ai < 0.0 ? -cos(ar) : cos(ar), ay);
-        return;
-    }
-    *re = sin(ar) * cosh(ai);
-    *im = cos(ar) * sinh(ai);
+    /* sin(x + i*y) = sin(x)cosh(y) + i*cos(x)sinh(y) = swap(sinh(y + i*x)). */
+    double tr;
+    double ti;
+    cx_sinh(ai, ar, &tr, &ti);
+    *re = ti;
+    *im = tr;
 }
 
 static void cx_cos(double ar, double ai, double *re, double *im)
 {
-    double ay = fabs(ai);
-
-    if (ay > 709.0 && ay < 1420.0) {
-        *re = cx_mul_half_exp(cos(ar), ay);
-        *im = cx_mul_half_exp(ai < 0.0 ? sin(ar) : -sin(ar), ay);
-        return;
-    }
-    *re = cos(ar) * cosh(ai);
-    *im = -sin(ar) * sinh(ai);
+    /* cos(x + i*y) = cos(x)cosh(y) - i*sin(x)sinh(y) = conj(cosh(y + i*x)). */
+    double tr;
+    double ti;
+    cx_cosh(ai, ar, &tr, &ti);
+    *re = tr;
+    *im = -ti;
 }
 
 static void cx_sinh(double ar, double ai, double *re, double *im)
@@ -266,42 +263,21 @@ void impl_ccos(double ar, double ai, double *out)
     cx_cos(ar, ai, &out[0], &out[1]);
 }
 
+void impl_ctanh(double ar, double ai, double *out);
+
 void impl_ctan(double ar, double ai, double *out)
 {
-    double d;
+    double tmp[2];
 
     if (isnan(ar)) {
         out[0] = NAN;
         out[1] = isinf(ai) ? copysign(1.0, ai) : NAN;
         return;
     }
-    if (isnan(ai)) {
-        out[0] = NAN;
-        out[1] = NAN;
-        return;
-    }
-    if (ai == 0.0) {
-        out[0] = tan(ar);
-        out[1] = ai;
-        return;
-    }
-    /* For |y| > 20, tanh(|y|) == 1 in double precision and
-     * Re(tan(x + i*y)) = sin(2x)/(cos(2x) + cosh(2y)) ~ 2*sin(2x)*exp(-2|y|). */
-    if (fabs(ai) > 20.0) {
-        double ay = fabs(ai);
-        double s2 = sin(2.0 * ar);
-        if (ay > 400.0) {
-            out[0] = copysign(0.0, s2);
-        } else {
-            double e = exp(-ay);
-            out[0] = (2.0 * s2 * e) * e;
-        }
-        out[1] = (ai > 0.0) ? 1.0 : -1.0;
-        return;
-    }
-    d = cos(2.0 * ar) + cosh(2.0 * ai);
-    out[0] = sin(2.0 * ar) / d;
-    out[1] = sinh(2.0 * ai) / d;
+    /* tan(x + i*y) = swap(tanh(y + i*x)). */
+    impl_ctanh(ai, ar, tmp);
+    out[0] = tmp[1];
+    out[1] = tmp[0];
 }
 
 void impl_csinh(double ar, double ai, double *out)
@@ -318,7 +294,7 @@ void impl_ctanh(double ar, double ai, double *out)
 {
     double d;
 
-    if (isnan(ai)) {
+    if (isnan(ai) || isinf(ai)) {
         out[0] = isinf(ar) ? copysign(1.0, ar) : NAN;
         out[1] = isinf(ar) ? 0.0 : NAN;
         return;
