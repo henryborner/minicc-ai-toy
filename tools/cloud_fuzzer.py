@@ -507,11 +507,16 @@ class CloudFuzzer:
             if not self.gcc:
                 problems.append("gcc not found in PATH")
         if self.args.mode in RT_MODES:
-            if not self.clang or not self.gcc:
+            # The rt driver is 32-bit C linked against glibc/libm.  Prefer the
+            # system multilib GCC: the service-local GCC 16 wrapper emits
+            # `.base64` for some constant pools, which the installed older
+            # binutils `as` cannot assemble.
+            rt_gcc = shutil.which("gcc-13") or self.gcc
+            if not self.clang or not rt_gcc:
                 problems.append("clang and gcc -m32 required for rt mode")
             else:
                 self.rt_harness = rt_fuzzer.RuntimeDiffHarness(
-                    self.repo_dir, self.clang, self.gcc)
+                    self.repo_dir, self.clang, rt_gcc)
                 rt_build_err = self.rt_harness.build()
                 if rt_build_err:
                     log("[warn] rt differential harness disabled: %s"
