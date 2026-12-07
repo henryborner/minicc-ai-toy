@@ -597,7 +597,11 @@ static IfVal ife_mul(IfEval *e)
             } else {
                 int64_t a = (int64_t)v.u;
                 int64_t b = (int64_t)r.u;
-                v = ifv_make((uint64_t)(is_div ? a / b : a % b), 0);
+                if (a == INT64_MIN && b == -1) {
+                    v = ifv_make(is_div ? (uint64_t)INT64_MIN : 0ull, 0);
+                } else {
+                    v = ifv_make((uint64_t)(is_div ? a / b : a % b), 0);
+                }
             }
         } else {
             return v;

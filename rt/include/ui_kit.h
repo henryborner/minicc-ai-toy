@@ -648,6 +648,8 @@ static inline int ui_textbox(UiCtx *u, int id, int x, int y, int w, int h,
     if (hov) u->hot_id = id;
     if (can && u->mouse_pressed) {
         if (hov) {
+            if (u->focus_id != id)
+                u->scroll_x = 0;
             u->focus_id = id;
             u->active_id = id;
             int click_col = (u->mx - (x + 6)) / UI_CHAR_W + u->scroll_x;
@@ -783,10 +785,16 @@ static inline int ui_textbox(UiCtx *u, int id, int x, int y, int w, int h,
     if (vis_chars < 1) vis_chars = 1;
     int sx = 0;
     if (focused) {
+        if (u->scroll_x < 0)
+            u->scroll_x = 0;
         if (u->cursor_pos < u->scroll_x)
             u->scroll_x = u->cursor_pos;
         if (u->cursor_pos > u->scroll_x + vis_chars)
             u->scroll_x = u->cursor_pos - vis_chars;
+        if (u->scroll_x > len - vis_chars)
+            u->scroll_x = len - vis_chars;
+        if (u->scroll_x < 0)
+            u->scroll_x = 0;
         sx = u->scroll_x;
     }
 
@@ -1019,23 +1027,26 @@ static inline int ui_spinbox(UiCtx *u, int id, int x, int y, int w, int h,
     int hov_inc = can && ui_hit(u->mx, u->my, inc_x, y, bw, h);
     int changed = 0;
 
+    int dec_id = 0x40000000 | (id << 1);
+    int inc_id = dec_id | 1;
+
     if (hov_dec) {
         u->hot_id = id;
-        if (u->mouse_pressed) u->active_id = id * 2;
+        if (u->mouse_pressed) u->active_id = dec_id;
     } else if (hov_inc) {
         u->hot_id = id;
-        if (u->mouse_pressed) u->active_id = id * 2 + 1;
+        if (u->mouse_pressed) u->active_id = inc_id;
     }
 
-    int prs_dec = (u->active_id == id * 2 && hov_dec && u->mouse_down);
-    int prs_inc = (u->active_id == id * 2 + 1 && hov_inc && u->mouse_down);
+    int prs_dec = (u->active_id == dec_id && hov_dec && u->mouse_down);
+    int prs_inc = (u->active_id == inc_id && hov_inc && u->mouse_down);
 
-    if (u->active_id == id * 2 && u->mouse_released && hov_dec) {
+    if (u->active_id == dec_id && u->mouse_released && hov_dec) {
         int nv = *val - step;
         if (nv < min_v) nv = min_v;
         if (nv != *val) { *val = nv; changed = 1; }
     }
-    if (u->active_id == id * 2 + 1 && u->mouse_released && hov_inc) {
+    if (u->active_id == inc_id && u->mouse_released && hov_inc) {
         int nv = *val + step;
         if (nv > max_v) nv = max_v;
         if (nv != *val) { *val = nv; changed = 1; }
@@ -1329,6 +1340,8 @@ static inline int ui_menu_popup(UiCtx *u, int id, int x, int y, int w,
         ph += (items[i][0] == '-' && items[i][1] == '-' && items[i][2] == '-') ? sep_h : item_h;
     if (x + w > u->w - 4) x = u->w - w - 4;
     if (x < 4) x = 4;
+    if (y + ph > u->h - 4) y = u->h - ph - 4;
+    if (y < 4) y = 4;
 
     /* Drop shadow + frame */
     minios_canvas_rect(x + 3, y + 3, w, ph, UI_COL_CL_DARK);
@@ -1463,7 +1476,7 @@ typedef struct UiFileDlg {
     char out_path[256];
     uint8_t drv_ok[4];
     uint8_t kinds[UI_FDLG_MAX];
-    char names[UI_FDLG_MAX][36];
+    char names[UI_FDLG_MAX][128];
 } UiFileDlg;
 
 static inline void ui_file_dlg_reload(UiFileDlg *d) {
@@ -1476,11 +1489,11 @@ static inline void ui_file_dlg_reload(UiFileDlg *d) {
         int r = (d->dir[0] == 'C' && d->dir[1] == ':' && d->dir[2] == '/' && d->dir[3] == '\0')
                 ? minios_readdir(i, &de)
                 : minios_readdir_path(d->dir, i, &de);
-        if (r != 0 || de.name[0] == '\0') break;
+        if (r <= 0 || de.name[0] == '\0') break;
         if (strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0) continue;
         int dst = d->count++;
         size_t ln = strlen(de.name);
-        if (ln > 35u) ln = 35u;
+        if (ln > sizeof(d->names[0]) - 1u) ln = sizeof(d->names[0]) - 1u;
         memcpy(d->names[dst], de.name, ln);
         d->names[dst][ln] = '\0';
         d->kinds[dst] = (uint8_t)de.kind;
@@ -1491,11 +1504,11 @@ static inline void ui_file_dlg_reload(UiFileDlg *d) {
             int di = (d->kinds[i] == MINIOS_FS_FAT32_DIR);
             int dj = (d->kinds[j] == MINIOS_FS_FAT32_DIR);
             if (dj > di || (dj == di && strcmp(d->names[i], d->names[j]) > 0)) {
-                char tmp[36];
+                char tmp[128];
                 uint8_t tk = d->kinds[i];
-                memcpy(tmp, d->names[i], 36u);
-                memcpy(d->names[i], d->names[j], 36u);
-                memcpy(d->names[j], tmp, 36u);
+                memcpy(tmp, d->names[i], sizeof(tmp));
+                memcpy(d->names[i], d->names[j], sizeof(tmp));
+                memcpy(d->names[j], tmp, sizeof(tmp));
                 d->kinds[i] = d->kinds[j];
                 d->kinds[j] = tk;
             }
@@ -1523,6 +1536,9 @@ static inline void ui_file_dlg_open(UiFileDlg *d, int save_mode, const char *ini
             if (dl < sizeof(d->dir)) {
                 memcpy(d->dir, init_path, dl);
                 d->dir[dl] = '\0';
+                for (size_t k = 0; k < dl; k++) {
+                    if (d->dir[k] == '\\') d->dir[k] = '/';
+                }
                 if (d->dir[0] >= 'a' && d->dir[0] <= 'z') d->dir[0] = (char)(d->dir[0] - 32);
             }
             size_t nl = strlen(slash + 1);
@@ -1622,6 +1638,7 @@ static inline int ui_file_dlg_draw(UiCtx *u, UiFileDlg *d, int id) {
     }
 
     int confirm = 0;
+    int picked_row = 0;
     for (int r = 0; r < vis; r++) {
         int idx = d->scroll + r;
         if (idx >= d->count) break;
@@ -1634,12 +1651,16 @@ static inline int ui_file_dlg_draw(UiCtx *u, UiFileDlg *d, int id) {
             minios_canvas_rect(lx + 2, ry, lw - 4, row_h, ui_hov());
         }
         uint32_t fg = (d->sel == idx) ? ui_sel_fg() : (is_dir ? ui_accent() : ui_pri());
-        char row_txt[48];
+        char row_txt[140];
+        size_t rn = strlen(d->names[idx]);
+        if (rn > 127u) rn = 127u;
         if (is_dir) {
-            strcpy(row_txt, "[DIR] ");
-            strcat(row_txt, d->names[idx]);
+            memcpy(row_txt, "[DIR] ", 6u);
+            memcpy(row_txt + 6u, d->names[idx], rn);
+            row_txt[6u + rn] = '\0';
         } else {
-            strcpy(row_txt, d->names[idx]);
+            memcpy(row_txt, d->names[idx], rn);
+            row_txt[rn] = '\0';
         }
         ui_text_clip(lx + 8, ry + 3, row_txt, lw - 16, fg);
         if (hov && u->mouse_pressed) {
@@ -1656,10 +1677,14 @@ static inline int ui_file_dlg_draw(UiCtx *u, UiFileDlg *d, int id) {
             } else {
                 int same = (d->sel == idx);
                 d->sel = idx;
-                strcpy(d->name, d->names[idx]);
+                size_t nl = strlen(d->names[idx]);
+                if (nl >= sizeof(d->name)) nl = sizeof(d->name) - 1u;
+                memcpy(d->name, d->names[idx], nl);
+                d->name[nl] = '\0';
                 u->cursor_pos = (int)strlen(d->name);
                 u->sel_anchor = u->cursor_pos;
                 u->scroll_x = 0;
+                picked_row = 1;
                 if (same && !d->save_mode) confirm = 1;
             }
         }
@@ -1673,10 +1698,15 @@ static inline int ui_file_dlg_draw(UiCtx *u, UiFileDlg *d, int id) {
     if (u->focus_id != tb_id) {
         u->focus_id = tb_id;
         u->cursor_pos = (int)strlen(d->name);
-        u->sel_anchor = 0;
+        u->sel_anchor = picked_row ? u->cursor_pos : 0;
     }
     u->modal_active = 0;
     int tb_res = ui_textbox(u, tb_id, mx + 12, tby, mw - 24, 24, d->name, (int)sizeof(d->name), "Filename...");
+    if (picked_row) {
+        u->focus_id = tb_id;
+        u->cursor_pos = (int)strlen(d->name);
+        u->sel_anchor = u->cursor_pos;
+    }
     u->modal_active = 1;
 
     int by = my + mh - 34;

@@ -21,7 +21,7 @@ static void (*rt_signal_handlers[RT_NSIG])(int);
 void (*signal(int sig, void (*func)(int)))(int) {
     void (*prev)(int);
 
-    if (sig <= 0 || sig >= RT_NSIG) {
+    if (sig <= 0 || sig >= RT_NSIG || func == SIG_ERR) {
         errno = EINVAL;
         return SIG_ERR;
     }

@@ -272,8 +272,11 @@ static void fp_movsx_ax(CgGen *g)
 /* Consume the integer in EAX (EDX:EAX for 64-bit) and push it on ST(0). */
 static void fp_int_to_fp(CgGen *g, Type *t)
 {
+    if (t && t->kind == TY_BITINT)
+        cg_bitint_norm(g, t);
     if (t && ((t->kind == TY_LLONG) ||
-              (t->kind == TY_ENUM && t->size == 8))) {
+              (t->kind == TY_ENUM && t->size == 8) ||
+              (t->kind == TY_BITINT && t->bitint_width > 32))) {
         int uns = t->is_unsigned;
         emit8(g, 0x52);                 /* push edx */
         emit8(g, 0x50);                 /* push eax */
@@ -484,6 +487,19 @@ void cg_fp_convert(CgGen *g, Type *t, Type *from)
             else
                 fp_to_i64(g);
             return;
+        case TY_BITINT:
+            if (t->bitint_width > 32) {
+                if (t->is_unsigned)
+                    fp_to_u64(g);
+                else
+                    fp_to_i64(g);
+            } else if (t->is_unsigned) {
+                fp_to_i64(g);       /* truncated int64, low half in EAX */
+            } else {
+                fp_to_i32(g);
+            }
+            cg_bitint_norm(g, t);
+            return;
         case TY_CHAR:
         case TY_SHORT:
         case TY_INT:
@@ -601,6 +617,10 @@ void cg_fp_test_truth(CgGen *g, Type *t)
  * integers to double when needed. */
 static void fp_eval(CgGen *g, Node *n)
 {
+    if (n && n->type && cc_bitint_wide(n->type)) {
+        cg_bi_to_scalar(g, n, g->cc->ty_double);
+        return;
+    }
     cg_gen_expr(g, n);
     if (!n || !cg_fp_type(n->type))
         fp_int_to_fp(g, n ? n->type : NULL);
@@ -611,6 +631,14 @@ void cg_fp_gen_cast(CgGen *g, Node *n)
     Type *to = n ? n->cast_ty : NULL;
     Type *from = n && n->lhs ? n->lhs->type : NULL;
 
+    if (from && cc_bitint_wide(from)) {
+        if (!to || to->kind == TY_VOID) {
+            cg_bi_gen_expr(g, n->lhs);
+            return;
+        }
+        cg_bi_to_scalar(g, n->lhs, to);
+        return;
+    }
     cg_gen_expr(g, n ? n->lhs : NULL);
     if (!to || to->kind == TY_VOID) {
         cg_fp_discard(g, from);
@@ -674,10 +702,23 @@ void cg_fp_gen_assign(CgGen *g, Node *n)
 
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
-        emit8(g, 0x50);                 /* push eax (address) */
-        cg_gen_expr(g, n->rhs);
-        cg_fp_convert(g, lt, rt);
-        emit8(g, 0x59);                 /* pop ecx (address) */
+        if (n->assign_off)
+            emit_mov_ebp_disp_eax(g, n->assign_off);
+        else
+            emit8(g, 0x50);             /* push eax (address) */
+        if (rt && cc_bitint_wide(rt)) {
+            cg_bi_to_scalar(g, n->rhs, lt);
+        } else {
+            cg_gen_expr(g, n->rhs);
+            cg_fp_convert(g, lt, rt);
+        }
+        if (n->assign_off) {
+            emit8(g, 0x8B);
+            emit8(g, 0x8D);             /* mov ecx, [ebp+disp32] */
+            emit32(g, (unsigned int)n->assign_off);
+        } else {
+            emit8(g, 0x59);             /* pop ecx (address) */
+        }
         fp_store_keep_ecx(g, lt);
         return;
     }
@@ -1602,46 +1643,38 @@ void cg_cx_gen_assign(CgGen *g, Node *n)
             fp_store_keep_ecx(g, lt);
             return;
         }
-        /* Integer destination. */
-        cx_mov_eax_ebp(g, n->assign_off);
-        emit8(g, 0x89);
-        emit8(g, 0xC1);             /* mov ecx, eax */
-        cg_load_ecx(g, lt);         /* old value -> EAX */
-        emit_push_eax(g);
-        cg_cx_to_scalar(g, n->rhs, lt);
-        emit8(g, 0x59);             /* pop ecx (old) */
-        switch (n->op) {
-        case OP_ADD_ASSIGN:
-            emit8(g, 0x01);
-            emit8(g, 0xC8);         /* add eax, ecx */
-            break;
-        case OP_SUB_ASSIGN:
-            emit8(g, 0x29);
-            emit8(g, 0xC8);         /* sub eax, ecx */
-            break;
-        case OP_MUL_ASSIGN:
-            emit8(g, 0x0F);
-            emit8(g, 0xAF);
-            emit8(g, 0xC1);         /* imul eax, ecx */
-            break;
-        default:
-            emit8(g, 0x91);         /* xchg eax, ecx (old in EAX) */
-            if (lt->is_unsigned) {
-                emit8(g, 0x31);
-                emit8(g, 0xD2);     /* xor edx, edx */
-                emit8(g, 0xF7);
-                emit8(g, 0xF1);     /* div ecx */
-            } else {
-                emit8(g, 0x99);     /* cdq */
-                emit8(g, 0xF7);
-                emit8(g, 0xF9);     /* idiv ecx */
+        /* Integer destination: compute in double (common real type) before
+         * narrowing back to lt so `-=` preserves lhs - rhs and fractional
+         * RHS values (e.g. `i *= 1.5`) are not truncated prematurely. */
+        {
+            Op bop = OP_NONE;
+            cx_mov_eax_ebp(g, n->assign_off);
+            emit8(g, 0x89);
+            emit8(g, 0xC1);             /* mov ecx, eax */
+            cg_load_ecx(g, lt);         /* old value -> EAX (or EDX:EAX) */
+            fp_int_to_fp(g, lt);        /* old value -> ST(0) */
+            fp_sub_esp(g, 8);
+            fp_fstp_qword_esp(g, 0);    /* save old as double */
+            cg_cx_to_scalar(g, n->rhs, g->cc->ty_double);
+            switch (n->op) {
+            case OP_ADD_ASSIGN: bop = OP_ADD; break;
+            case OP_SUB_ASSIGN: bop = OP_SUB; break;
+            case OP_MUL_ASSIGN: bop = OP_MUL; break;
+            case OP_DIV_ASSIGN: bop = OP_DIV; break;
+            default: break;
             }
-            break;
+            switch (bop) {
+            case OP_ADD: fp_fadd_qword_esp(g, 0); break;
+            case OP_SUB: fp_fsubr_qword_esp(g, 0); break;
+            case OP_MUL: fp_fmul_qword_esp(g, 0); break;
+            default:     fp_fdivr_qword_esp(g, 0); break;
+            }
+            fp_add_esp(g, 8);
+            cg_fp_convert(g, lt, g->cc->ty_double);
+            cx_mov_ecx_ebp(g, n->assign_off);
+            cg_store_ecx(g, lt);
+            return;
         }
-        cg_convert_to(g, lt, lt);
-        cx_mov_ecx_ebp(g, n->assign_off);
-        cg_store_ecx(g, lt);
-        return;
     }
 
     if (n->op == OP_ASSIGN) {
@@ -1725,6 +1758,8 @@ void cg_cx_gen_expr(CgGen *g, Node *n)
 
     case ND_COMMA:
         cg_gen_expr(g, n->lhs);
+        if (n->lhs && n->lhs->type && cg_fp_type(n->lhs->type))
+            cg_fp_discard(g, n->lhs->type);
         cg_gen_expr(g, n->rhs);
         return;
 

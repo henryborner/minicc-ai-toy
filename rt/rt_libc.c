@@ -395,6 +395,7 @@ long strtol(const char *s, char **endptr, int base) {
     int neg = 0;
     int overflow = 0;
     unsigned long acc = 0;
+    unsigned long limit;
     unsigned long cutoff;
     unsigned long cutlim;
     int any = 0;
@@ -434,13 +435,17 @@ long strtol(const char *s, char **endptr, int base) {
     }
 
     if (base < 2 || base > 36) {
+        errno = EINVAL;
         if (endptr)
             *endptr = (char *)start;
         return 0;
     }
 
-    cutoff = ULONG_MAX / (unsigned long)base;
-    cutlim = ULONG_MAX % (unsigned long)base;
+    /* Signed magnitude limit: LONG_MAX, or LONG_MAX + 1 when negative so
+     * that LONG_MIN itself is representable without signed negation. */
+    limit = neg ? (unsigned long)LONG_MAX + 1u : (unsigned long)LONG_MAX;
+    cutoff = limit / (unsigned long)base;
+    cutlim = limit % (unsigned long)base;
 
     for (;;) {
         int d = rt_digit_value((unsigned char)*s);
@@ -457,8 +462,10 @@ long strtol(const char *s, char **endptr, int base) {
 
     if (endptr)
         *endptr = (char *)(any ? s : start);
-    if (overflow)
+    if (overflow) {
+        errno = ERANGE;
         return neg ? LONG_MIN : LONG_MAX;
+    }
     if (neg)
         return (long)(0u - acc);
     return (long)acc;
@@ -508,6 +515,7 @@ unsigned long strtoul(const char *s, char **endptr, int base) {
     }
 
     if (base < 2 || base > 36) {
+        errno = EINVAL;
         if (endptr)
             *endptr = (char *)start;
         return 0;
@@ -531,8 +539,10 @@ unsigned long strtoul(const char *s, char **endptr, int base) {
 
     if (endptr)
         *endptr = (char *)(any ? s : start);
-    if (overflow)
+    if (overflow) {
+        errno = ERANGE;
         return ULONG_MAX;
+    }
     if (neg)
         return 0u - acc;
     return acc;
@@ -633,6 +643,7 @@ static unsigned long long rt_strtou_core(const char *s, char **endptr,
     }
 
     if (base < 2 || base > 36) {
+        errno = EINVAL;
         if (endptr)
             *endptr = (char *)start;
         if (negative)
@@ -879,11 +890,16 @@ double strtod(const char *s, char **endptr) {
         int d;
 
         while ((d = rt_digit_in((unsigned char)*q, 10)) >= 0) {
-            if (ndig < 19) {
-                mant = mant * 10ULL + (unsigned long long)d;
-                ndig++;
-            } else {
-                exp10++;
+            /* Leading zeros are not significant and must not consume the
+             * 19-digit mantissa budget.  Once a non-zero digit is seen,
+             * every following digit is significant. */
+            if (!(mant == 0 && d == 0)) {
+                if (ndig < 19) {
+                    mant = mant * 10ULL + (unsigned long long)d;
+                    ndig++;
+                } else {
+                    exp10++;
+                }
             }
             any = 1;
             q++;
@@ -891,7 +907,11 @@ double strtod(const char *s, char **endptr) {
         if (*q == '.') {
             q++;
             while ((d = rt_digit_in((unsigned char)*q, 10)) >= 0) {
-                if (ndig < 19) {
+                if (mant == 0 && d == 0) {
+                    /* Leading fractional zero: not significant, but it
+                     * still shifts the decimal exponent. */
+                    exp10--;
+                } else if (ndig < 19) {
                     mant = mant * 10ULL + (unsigned long long)d;
                     ndig++;
                     exp10--;
@@ -929,6 +949,12 @@ double strtod(const char *s, char **endptr) {
             double v = __rt_scale10((double)mant, exp10);
             if (endptr)
                 *endptr = (char *)q;
+            if (mant != 0) {
+                double a = (v < 0.0) ? -v : v;
+                /* Overflow to infinity or underflow to zero: report ERANGE. */
+                if (a > 1.7976931348623157e308 || a == 0.0)
+                    errno = ERANGE;
+            }
             return neg ? -v : v;
         }
     }
@@ -994,6 +1020,7 @@ __asm__(
     "lldiv:\n"
     "    pushl %ebp\n"
     "    movl %esp, %ebp\n"
+    "    subl $8, %esp\n"
     "    leal -8(%ebp), %eax\n"
     "    pushl %eax\n"
     "    pushl 24(%ebp)\n"
@@ -1055,6 +1082,7 @@ __asm__(
     "imaxdiv:\n"
     "    pushl %ebp\n"
     "    movl %esp, %ebp\n"
+    "    subl $8, %esp\n"
     "    leal -8(%ebp), %eax\n"
     "    pushl %eax\n"
     "    pushl 24(%ebp)\n"
@@ -1657,6 +1685,8 @@ int mblen(const char *s, size_t n) {
 
     if (!s)
         return 0;
+    if (n == 0)
+        return -1;
     if (s[0] == 0)
         return 0;
     r = rt_utf8_decode((const unsigned char *)s, n, &cp);
@@ -1675,6 +1705,8 @@ int mbtowc(wchar_t *pwc, const char *s, size_t n) {
 
     if (!s)
         return 0;
+    if (n == 0)
+        return -1;
     if (s[0] == 0) {
         if (pwc)
             *pwc = 0;
@@ -1717,7 +1749,7 @@ size_t mbstowcs(wchar_t *dst, const char *src, size_t n) {
     if (!src)
         return 0;
     len = strlen(src);
-    while (pos < len) {
+    while (pos < len && (!dst || count < n)) {
         uint32_t cp;
         int r = rt_utf8_decode((const unsigned char *)src + pos, len - pos,
                                &cp);
@@ -1725,7 +1757,7 @@ size_t mbstowcs(wchar_t *dst, const char *src, size_t n) {
             errno = EILSEQ;
             return (size_t)-1;
         }
-        if (dst && count < n)
+        if (dst)
             dst[count] = (wchar_t)cp;
         count++;
         pos += (size_t)r;
@@ -1750,8 +1782,10 @@ size_t wcstombs(char *dst, const wchar_t *src, size_t n) {
             errno = EILSEQ;
             return (size_t)-1;
         }
+        if (dst && count + (size_t)k > n)
+            break; /* never split a UTF-8 sequence */
         for (j = 0; j < k; j++) {
-            if (dst && count < n)
+            if (dst)
                 dst[count] = (char)tmp[j];
             count++;
         }
@@ -1800,6 +1834,8 @@ size_t mbrtoc8(char8_t *pc8, const char *s, size_t n, mbstate_t *ps) {
         ps->__value = 0;
         return 0;
     }
+    if (n == 0)
+        return (size_t)-2;
     if (s[0] == 0) {
         if (pc8)
             pc8[0] = 0;
@@ -1832,50 +1868,32 @@ size_t mbrtoc8(char8_t *pc8, const char *s, size_t n, mbstate_t *ps) {
 }
 
 size_t c8rtomb(char *pc, char8_t c8, mbstate_t *ps) {
+    static mbstate_t internal_ps;
     unsigned char b = (unsigned char)c8;
-    unsigned int len;
-    unsigned int have;
-    unsigned int cur;
+    unsigned char b0;
+    uint32_t cp;
 
+    if (!ps)
+        ps = &internal_ps;
     if (!pc) {
-        if (ps) {
-            ps->__state = 0;
-            ps->__value = 0;
-        }
-        return 0;
+        ps->__state = 0;
+        ps->__value = 0;
+        return 1;
     }
-    if (!ps) {
+    if (ps->__state == 0) {
         if (b < 0x80u) {
             pc[0] = (char)b;
             return 1;
+        }
+        if ((b >= 0xC2u && b <= 0xDFu) || (b >= 0xE0u && b <= 0xEFu) ||
+            (b >= 0xF0u && b <= 0xF4u)) {
+            ps->__state = 1u;
+            ps->__value = (unsigned int)b;
+            return 0;
         }
         errno = EILSEQ;
         return (size_t)-1;
     }
-
-    have = ps->__state;
-    if (have == 0) {
-        if (b < 0x80u) {
-            pc[0] = (char)b;
-            return 1;
-        }
-        if (b >= 0xC2u && b <= 0xDFu)
-            len = 2;
-        else if (b >= 0xE0u && b <= 0xEFu)
-            len = 3;
-        else if (b >= 0xF0u && b <= 0xF4u)
-            len = 4;
-        else {
-            errno = EILSEQ;
-            return (size_t)-1;
-        }
-        ps->__state = 1u;
-        ps->__value = (unsigned int)b;
-        (void)len;
-        return 0;
-    }
-
-    cur = ps->__state;
     if ((b & 0xC0u) != 0x80u) {
         ps->__state = 0;
         ps->__value = 0;
@@ -1883,11 +1901,22 @@ size_t c8rtomb(char *pc, char8_t c8, mbstate_t *ps) {
         return (size_t)-1;
     }
     ps->__value = (ps->__value << 8) | (unsigned int)b;
-    ps->__state = cur + 1u;
+    ps->__state = ps->__state + 1u;
+
     if (ps->__state == 2u) {
-        unsigned char b0 = (unsigned char)(ps->__value >> 8);
-        if ((b0 >= 0xE0u && b0 <= 0xEFu) || (b0 >= 0xF0u && b0 <= 0xF4u))
-            return 0;
+        b0 = (unsigned char)(ps->__value >> 8);
+        if (b0 >= 0xE0u) {
+            if ((b0 == 0xE0u && b < 0xA0u) ||
+                (b0 == 0xEDu && b > 0x9Fu) ||
+                (b0 == 0xF0u && b < 0x90u) ||
+                (b0 == 0xF4u && b > 0x8Fu)) {
+                ps->__state = 0;
+                ps->__value = 0;
+                errno = EILSEQ;
+                return (size_t)-1;
+            }
+            return 0; /* lead of a longer sequence: keep accumulating */
+        }
         pc[0] = (char)b0;
         pc[1] = (char)b;
         ps->__state = 0;
@@ -1895,21 +1924,41 @@ size_t c8rtomb(char *pc, char8_t c8, mbstate_t *ps) {
         return 2;
     }
     if (ps->__state == 3u) {
-        unsigned char b0 = (unsigned char)(ps->__value >> 16);
+        b0 = (unsigned char)(ps->__value >> 16);
         if (b0 >= 0xF0u)
-            return 0;
-        pc[0] = (char)(ps->__value >> 16);
+            return 0; /* 4-byte sequence: keep accumulating */
+        cp = (((uint32_t)b0 & 0x0Fu) << 12) |
+             (((uint32_t)((ps->__value >> 8) & 0xFFu) & 0x3Fu) << 6) |
+             ((uint32_t)b & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+            ps->__state = 0;
+            ps->__value = 0;
+            errno = EILSEQ;
+            return (size_t)-1;
+        }
+        pc[0] = (char)b0;
         pc[1] = (char)(ps->__value >> 8);
-        pc[2] = (char)ps->__value;
+        pc[2] = (char)b;
         ps->__state = 0;
         ps->__value = 0;
         return 3;
     }
     /* Four-byte sequence complete. */
+    b0 = (unsigned char)(ps->__value >> 24);
+    cp = (((uint32_t)b0 & 0x07u) << 18) |
+         (((uint32_t)((ps->__value >> 16) & 0xFFu) & 0x3Fu) << 12) |
+         (((uint32_t)((ps->__value >> 8) & 0xFFu) & 0x3Fu) << 6) |
+         ((uint32_t)b & 0x3Fu);
+    if (cp < 0x10000u || cp > 0x10FFFFu) {
+        ps->__state = 0;
+        ps->__value = 0;
+        errno = EILSEQ;
+        return (size_t)-1;
+    }
     pc[0] = (char)(ps->__value >> 24);
     pc[1] = (char)(ps->__value >> 16);
     pc[2] = (char)(ps->__value >> 8);
-    pc[3] = (char)ps->__value;
+    pc[3] = (char)b;
     ps->__state = 0;
     ps->__value = 0;
     return 4;
@@ -1933,6 +1982,8 @@ size_t mbrtoc16(char16_t *pc16, const char *s, size_t n, mbstate_t *ps) {
         }
         return 0;
     }
+    if (n == 0)
+        return (size_t)-2;
     if (s[0] == 0) {
         if (pc16)
             *pc16 = 0;
@@ -1961,18 +2012,19 @@ size_t mbrtoc16(char16_t *pc16, const char *s, size_t n, mbstate_t *ps) {
 }
 
 size_t c16rtomb(char *pc, char16_t c16, mbstate_t *ps) {
+    static mbstate_t internal_ps;
     unsigned char tmp[4];
     uint32_t cp;
     int n;
 
+    if (!ps)
+        ps = &internal_ps;
     if (!pc) {
-        if (ps) {
-            ps->__state = 0;
-            ps->__value = 0;
-        }
-        return 0;
+        ps->__state = 0;
+        ps->__value = 0;
+        return 1;
     }
-    if (ps && ps->__state == 1u) {
+    if (ps->__state == 1u) {
         if (c16 < 0xDC00u || c16 > 0xDFFFu) {
             ps->__state = 0;
             ps->__value = 0;
@@ -1995,10 +2047,8 @@ size_t c16rtomb(char *pc, char16_t c16, mbstate_t *ps) {
         return (size_t)n;
     }
     if (c16 >= 0xD800u && c16 <= 0xDBFFu) {
-        if (ps) {
-            ps->__state = 1u;
-            ps->__value = (unsigned int)c16;
-        }
+        ps->__state = 1u;
+        ps->__value = (unsigned int)c16;
         return 0;
     }
     if (c16 >= 0xDC00u && c16 <= 0xDFFFu) {
@@ -2029,6 +2079,8 @@ size_t mbrtoc32(char32_t *pc32, const char *s, size_t n, mbstate_t *ps) {
         }
         return 0;
     }
+    if (n == 0)
+        return (size_t)-2;
     if (s[0] == 0) {
         if (pc32)
             *pc32 = 0;
@@ -2047,16 +2099,17 @@ size_t mbrtoc32(char32_t *pc32, const char *s, size_t n, mbstate_t *ps) {
 }
 
 size_t c32rtomb(char *pc, char32_t c32, mbstate_t *ps) {
+    static mbstate_t internal_ps;
     unsigned char tmp[4];
     int n;
     int i;
 
+    if (!ps)
+        ps = &internal_ps;
     if (!pc) {
-        if (ps) {
-            ps->__state = 0;
-            ps->__value = 0;
-        }
-        return 0;
+        ps->__state = 0;
+        ps->__value = 0;
+        return 1;
     }
     n = rt_utf8_encode((uint32_t)c32, tmp);
     if (n < 0) {

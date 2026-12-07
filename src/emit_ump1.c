@@ -763,8 +763,18 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
             idx = elf_hash_lookup(st.owner, map_buckets, map_next,
                                   map_cap, f->sym);
             if (idx < 0) {
-                emit_error(cc, "ELF32: undefined relocation symbol");
-                goto done;
+                /* Cross-block .L* local labels are omitted from the ELF
+                 * symbol table; resolve them against their section symbol. */
+                CgSymLoc *tl = cg_find_sym(out, f->sym);
+                const char *nm = (f->sym && f->sym->asm_label) ? f->sym->asm_label
+                                 : (f->sym ? f->sym->name : NULL);
+                if (tl && nm && nm[0] == '.' && nm[1] == 'L') {
+                    idx = elf_sec_index(tl->sec);
+                    addend += (int)tl->off;
+                } else {
+                    emit_error(cc, "ELF32: undefined relocation symbol");
+                    goto done;
+                }
             }
             break;
         case CG_TGT_ABS:
@@ -960,6 +970,10 @@ int cg_emit_elf32(CcState *cc, CgOutput *out, const char *path)
             elf_buf_u32(&img, entsize);
         }
 
+        if (!img.data || img.len < ehsize) {
+            emit_error(cc, "ELF32: out of memory");
+            goto done;
+        }
         p = (unsigned char *)img.data;
         memset(p, 0, 16);
         p[0] = 0x7F;

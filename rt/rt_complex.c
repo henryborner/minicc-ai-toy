@@ -68,8 +68,24 @@ static void cx_div(double ar, double ai, double br, double bi,
 static void cx_exp(double ar, double ai, double *re, double *im)
 {
     double e = exp(ar);
-    *re = e * cos(ai);
-    *im = e * sin(ai);
+    double c;
+    double s;
+
+    if (ai == 0.0) {
+        *re = e;
+        *im = copysign(0.0, ai);
+        return;
+    }
+    c = cos(ai);
+    s = sin(ai);
+    if (isinf(e)) {
+        /* Inf * 0 is NaN: a mathematically zero component stays zero. */
+        *re = (c == 0.0) ? copysign(0.0, c) : e * c;
+        *im = (s == 0.0) ? copysign(0.0, s) : e * s;
+    } else {
+        *re = e * c;
+        *im = e * s;
+    }
 }
 
 static void cx_log(double ar, double ai, double *re, double *im)
@@ -96,7 +112,7 @@ static void cx_sqrt(double ar, double ai, double *re, double *im)
     } else {
         t = sqrt(0.5 * (mag - ar));
         *re = fabs(ai) / (2.0 * t);
-        *im = (ai >= 0.0) ? t : -t;
+        *im = copysign(t, ai);
     }
 }
 
@@ -171,7 +187,10 @@ void impl_cpow(double ar, double ai, double br, double bi, double *out)
         if (br == 0.0 && bi == 0.0) {
             out[0] = 1.0;
             out[1] = 0.0;
-        } else if (br > 0.0) {
+        } else if (isnan(br) || isnan(bi)) {
+            out[0] = NAN;
+            out[1] = NAN;
+        } else if (br > 0.0 && !isnan(bi)) {
             out[0] = 0.0;
             out[1] = 0.0;
         } else {
@@ -201,6 +220,19 @@ void impl_ctan(double ar, double ai, double *out)
     double si;
     double cr;
     double ci;
+
+    /* tanh(y) saturates to +/-1 well before |y| == 20, and cosh/sinh(2y)
+     * would overflow to Inf/Inf = NaN in the raw formula. */
+    if (ai > 20.0) {
+        out[0] = copysign(0.0, sin(2.0 * ar));
+        out[1] = 1.0;
+        return;
+    }
+    if (ai < -20.0) {
+        out[0] = copysign(0.0, sin(2.0 * ar));
+        out[1] = -1.0;
+        return;
+    }
     cx_sin(ar, ai, &sr, &si);
     cx_cos(ar, ai, &cr, &ci);
     cx_div(sr, si, cr, ci, &out[0], &out[1]);
@@ -222,6 +254,19 @@ void impl_ctanh(double ar, double ai, double *out)
     double si;
     double cr;
     double ci;
+
+    /* tanh(x) saturates to +/-1 well before |x| == 20, and cosh/sinh(2x)
+     * would overflow to Inf/Inf = NaN in the raw formula. */
+    if (ar > 20.0) {
+        out[0] = 1.0;
+        out[1] = copysign(0.0, sin(2.0 * ai));
+        return;
+    }
+    if (ar < -20.0) {
+        out[0] = -1.0;
+        out[1] = copysign(0.0, sin(2.0 * ai));
+        return;
+    }
     cx_sinh(ar, ai, &sr, &si);
     cx_cosh(ar, ai, &cr, &ci);
     cx_div(sr, si, cr, ci, &out[0], &out[1]);
@@ -278,6 +323,21 @@ void impl_casinh(double ar, double ai, double *out)
     double sr;
     double si;
 
+    /* casinh is odd: evaluating at -z avoids the catastrophic cancellation
+     * of z + csqrt(z*z + 1) for large negative real parts. */
+    if (ar < 0.0 || (ar == 0.0 && signbit(ar))) {
+        impl_casinh(-ar, -ai, out);
+        out[0] = -out[0];
+        out[1] = -out[1];
+        return;
+    }
+    /* z*z overflows to Inf for |z| above ~1.3e154; the asymptotic
+     * casinh(z) = clog(2*z) = clog(z) + ln(2) stays finite. */
+    if (ar > 1e150 || ai > 1e150 || ai < -1e150) {
+        cx_log(ar, ai, &out[0], &out[1]);
+        out[0] += M_LN2;
+        return;
+    }
     /* clog(z + csqrt(z*z + 1)) */
     zr = ar * ar - ai * ai + 1.0;
     zi = 2.0 * ar * ai;

@@ -28,25 +28,26 @@ static void rt_norm_path(const char *in, char *out, size_t cap);
 #define RT_F_STATIC  0x80u
 
 #define RT_STREAM_BUF 128u
+#define RT_FILE_PUSH  16u
 
 struct rt_file {
     int fd; /* -1 stdin, -2 stdout, -3 stderr, >=RT_FD_BASE POSIX fd */
     unsigned flags;
-    int has_unget;  /* one-byte ungetc() pushback slot */
-    int unget_ch;
+    unsigned upush_n;                  /* pending ungetc() bytes */
+    unsigned char upush[RT_FILE_PUSH]; /* LIFO pushback stack, top last */
     unsigned blen;
     unsigned char buf[RT_STREAM_BUF];
     struct rt_file *next;
 };
 
 static struct rt_file rt_stdin_file = {
-    -1, RT_F_READ | RT_F_STATIC, 0, 0, 0, {0}, NULL
+    .fd = -1, .flags = RT_F_READ | RT_F_STATIC
 };
 static struct rt_file rt_stdout_file = {
-    -2, RT_F_WRITE | RT_F_STATIC | RT_F_LINEBUF, 0, 0, 0, {0}, NULL
+    .fd = -2, .flags = RT_F_WRITE | RT_F_STATIC | RT_F_LINEBUF
 };
 static struct rt_file rt_stderr_file = {
-    -3, RT_F_WRITE | RT_F_STATIC | RT_F_UNBUF, 0, 0, 0, {0}, NULL
+    .fd = -3, .flags = RT_F_WRITE | RT_F_STATIC | RT_F_UNBUF
 };
 FILE *stdin = &rt_stdin_file;
 FILE *stdout = &rt_stdout_file;
@@ -113,6 +114,12 @@ static int rt_flush(FILE *fp) {
     while (done < fp->blen) {
         int n = rt_out_raw(fp, fp->buf + done, fp->blen - done);
         if (n <= 0) {
+            /* Keep only the bytes that were never accepted, so a retry does
+             * not re-emit data that already reached the device. */
+            if (done > 0) {
+                memmove(fp->buf, fp->buf + done, fp->blen - done);
+                fp->blen -= done;
+            }
             fp->flags |= RT_F_ERR;
             return -1;
         }
@@ -168,11 +175,8 @@ int putchar(int c) {
 int fgetc(FILE *fp) {
     if (!fp || !(fp->flags & RT_F_READ))
         return EOF;
-    if (fp->has_unget) {
-        int c = fp->unget_ch;
-        fp->has_unget = 0;
-        return c;
-    }
+    if (fp->upush_n > 0)
+        return (int)fp->upush[--fp->upush_n];
     if (fp->flags & RT_F_WRITE)
         (void)rt_flush(fp);
 
@@ -191,10 +195,11 @@ int getc(FILE *fp) {
 int ungetc(int c, FILE *fp) {
     if (!fp || c == EOF || !(fp->flags & RT_F_READ))
         return EOF;
-    fp->unget_ch = c & 0xFF;
-    fp->has_unget = 1;
+    if (fp->upush_n >= RT_FILE_PUSH)
+        return EOF;
+    fp->upush[fp->upush_n++] = (unsigned char)c;
     fp->flags &= ~RT_F_EOF;
-    return fp->unget_ch;
+    return c & 0xFF;
 }
 
 int getchar(void) {
@@ -233,10 +238,8 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp) {
     unsigned char *dst = (unsigned char *)ptr;
     size_t got = 0;
 
-    if (fp->has_unget && got < total) {
-        dst[got++] = (unsigned char)fp->unget_ch;
-        fp->has_unget = 0;
-    }
+    while (fp->upush_n > 0 && got < total)
+        dst[got++] = fp->upush[--fp->upush_n];
 
     if (fp->fd == -1) {
         /* The MiniOS console has no EOF; return a short read of one byte. */
@@ -284,14 +287,14 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *fp) {
 
 int fflush(FILE *fp) {
     if (fp) {
-        fp->has_unget = 0;
+        fp->upush_n = 0;
         return rt_flush(fp);
     }
 
     rt_streams_init();
     int rc = 0;
     for (FILE *p = rt_streams; p; p = p->next) {
-        p->has_unget = 0;
+        p->upush_n = 0;
         if (rt_flush(p) < 0)
             rc = EOF;
     }
@@ -329,7 +332,7 @@ int fseek(FILE *fp, long offset, int whence) {
     if (fp->flags & RT_F_WRITE)
         (void)rt_flush(fp);
     fp->flags &= ~RT_F_EOF;
-    fp->has_unget = 0;
+    fp->upush_n = 0;
     int r = sys_seek(rt_raw_fd(fp), (int32_t)offset, whence);
     return r < 0 ? -1 : 0;
 }
@@ -340,7 +343,11 @@ long ftell(FILE *fp) {
     if (fp->flags & RT_F_WRITE)
         (void)rt_flush(fp);
     int r = sys_seek(rt_raw_fd(fp), 0, SEEK_CUR);
-    return r < 0 ? -1 : (long)r;
+    if (r < 0)
+        return -1;
+    if (fp->upush_n > 0 && (long)r >= (long)fp->upush_n)
+        r -= (int)fp->upush_n;
+    return (long)r;
 }
 
 void rewind(FILE *fp) {
@@ -367,7 +374,7 @@ int fsetpos(FILE *fp, const fpos_t *pos) {
         return -1;
     if (fseek(fp, (long)*pos, SEEK_SET) != 0)
         return -1;
-    fp->has_unget = 0;
+    fp->upush_n = 0;
     return 0;
 }
 
@@ -444,8 +451,7 @@ FILE *fopen(const char *path, const char *mode) {
     memset(fp, 0, sizeof(*fp));
     fp->fd = fd;
     fp->flags = fflags | RT_F_HEAP;
-    fp->has_unget = 0;
-    fp->unget_ch = 0;
+    fp->upush_n = 0;
     rt_register(fp);
     return fp;
 }
@@ -453,22 +459,25 @@ FILE *fopen(const char *path, const char *mode) {
 int fclose(FILE *fp) {
     if (!fp)
         return EOF;
-    (void)rt_flush(fp);
 
-    if (fp->flags & RT_F_STATIC) {
-        rt_unregister(fp);
-        return 0;
-    }
+    int flush_err = (rt_flush(fp) == EOF);
+    int fd = rt_raw_fd(fp);
+    int rc = flush_err ? EOF : 0;
 
-    int rc = 0;
-    if (rt_raw_fd(fp) >= 0) {
-        if (sys_close(rt_raw_fd(fp)) < 0)
+    /* Console streams use fd -1/-2/-3, so rt_raw_fd() only ever reports a
+     * real file descriptor here.  Close it even for RT_F_STATIC streams. */
+    if (fd >= 0) {
+        if (sys_close(fd) < 0)
             rc = EOF;
     }
     rt_unregister(fp);
     fp->fd = -1;
-    fp->flags = 0;
-    free(fp);
+    if (!(fp->flags & RT_F_STATIC)) {
+        fp->flags = 0;
+        free(fp);
+    } else {
+        fp->flags &= ~(RT_F_READ | RT_F_WRITE);
+    }
     return rc;
 }
 
@@ -477,30 +486,39 @@ FILE *freopen(const char *path, const char *mode, FILE *fp) {
     struct rt_file tmp;
     struct rt_file *keep_next;
     unsigned keep_flags;
+    int fd;
 
     if (!fp || !path || !mode)
         return NULL;
+
+    /* Flush and close the old stream before touching path: reopening the same
+     * file must not truncate it while buffered data is still pending. */
+    if (rt_flush(fp) == EOF)
+        return NULL;
+    fd = rt_raw_fd(fp);
+    if (fd >= 0 && sys_close(fd) < 0)
+        return NULL;
+    keep_flags = fp->flags;
+    fp->fd = -1;
+    fp->flags = keep_flags & (RT_F_STATIC | RT_F_HEAP);
+    fp->upush_n = 0;
+
     nf = fopen(path, mode);
     if (!nf)
         return NULL;
-
-    (void)fflush(fp);
-    if (!(fp->flags & RT_F_STATIC) && rt_raw_fd(fp) >= 0)
-        (void)sys_close(rt_raw_fd(fp));
 
     rt_unregister(nf);
     tmp = *nf;
     free(nf);
 
     keep_next = fp->next;
-    keep_flags = fp->flags;
     *fp = tmp;
     fp->next = keep_next;
     fp->flags = (tmp.flags & ~RT_F_STATIC) |
                 (keep_flags & (RT_F_STATIC | RT_F_HEAP));
     if (!(keep_flags & RT_F_STATIC))
         fp->flags |= RT_F_HEAP;
-    fp->has_unget = 0;
+    fp->upush_n = 0;
     return fp;
 }
 
@@ -749,6 +767,8 @@ int close(int fd) {
 ssize_t read(int fd, void *buf, size_t count) {
     if (!buf)
         return -1;
+    if (count == 0)
+        return 0;
     if (fd == 0) {
         int c = sys_getchar();
         if (c < 0)
@@ -859,6 +879,10 @@ static void rt_emit_number(struct rt_out *o, uint64_t value, unsigned base,
         dlen = rt_utoa64(value, base, upper, digits);
 
     int zeros = (precision > dlen) ? precision - dlen : 0;
+    /* ISO C 7.23.6.1: '#' with 'o' forces a leading '0' digit (a precision
+     * bump is equivalent and composes correctly with width/zero padding). */
+    if (alternate && base == 8 && zeros == 0 && (dlen == 0 || digits[0] != '0'))
+        zeros = 1;
     char sign = negative ? '-' : plus ? '+' : space ? ' ' : 0;
     int sign_len = sign ? 1 : 0;
     const char *prefix = "";
@@ -1439,22 +1463,30 @@ static int rt_vformat(struct rt_out *o, const char *fmt, va_list ap) {
          * w16 -> h, w32 -> natural int/double width, w64 -> ll. */
         if (*fmt == 'w') {
             const char *save = fmt;
+            int is_fast = 0;
             int w = 0;
 
             fmt++;
-            if (*fmt == 'f')
+            if (*fmt == 'f') {
+                is_fast = 1;
                 fmt++;
+            }
             if (*fmt >= '0' && *fmt <= '9') {
                 while (*fmt >= '0' && *fmt <= '9') {
                     w = w * 10 + (*fmt - '0');
                     fmt++;
                 }
-                if (w == 8)
+                /* int8_t/int_fast8_t are signed char, int_fast16_t is int,
+                 * int_fast32_t is int and int_fast64_t is long long on this
+                 * i386 target (see include/stdint.h). */
+                if (w == 8) {
                     hcount = 2;
-                else if (w == 16)
-                    hcount = 1;
-                else if (w == 64)
+                } else if (w == 16) {
+                    if (!is_fast)
+                        hcount = 1; /* int_fast16_t is a full 32-bit int */
+                } else if (w == 64) {
                     lcount = 2;
+                }
             } else {
                 fmt = save;
             }
@@ -1471,8 +1503,12 @@ static int rt_vformat(struct rt_out *o, const char *fmt, va_list ap) {
                 fmt++;
             }
         }
-        if (*fmt == 'z' || *fmt == 't' || *fmt == 'j')
+        if (*fmt == 'z' || *fmt == 't') {
             fmt++;
+        } else if (*fmt == 'j') {
+            lcount = 2; /* intmax_t / uintmax_t are 64-bit on this target */
+            fmt++;
+        }
 
         ch = *fmt;
         if (!ch)
@@ -1547,9 +1583,15 @@ static int rt_vformat(struct rt_out *o, const char *fmt, va_list ap) {
             const char *s = va_arg(ap, const char *);
             if (!s)
                 s = "(null)";
-            int len = (int)strlen(s);
-            if (precision >= 0 && len > precision)
-                len = precision;
+            int len;
+            if (precision >= 0) {
+                /* the argument may not be NUL-terminated that early */
+                len = 0;
+                while (len < precision && s[len])
+                    len++;
+            } else {
+                len = (int)strlen(s);
+            }
             int pad = (width > len) ? width - len : 0;
             if (!left)
                 rt_out_repeat(o, ' ', pad);
@@ -2059,8 +2101,12 @@ static int rt_scan_float(struct rt_scan *in, int width, double *out) {
             if (d < 0 || d >= 10)
                 break;
             if (ndig < 19) {
+                /* Leading zeros must not consume the 19-digit mantissa
+                 * budget: "0.00000000000000000001" still needs full
+                 * precision. */
+                if (mant != 0 || d != 0)
+                    ndig++;
                 mant = mant * 10ULL + (unsigned long long)d;
-                ndig++;
             } else {
                 exp10++;
             }
@@ -2075,7 +2121,9 @@ static int rt_scan_float(struct rt_scan *in, int width, double *out) {
                 d = (c >= 0) ? rt_scan_digit(c) : -1;
                 if (d < 0 || d >= 10)
                     break;
-                if (ndig < 19) {
+                if (mant == 0 && d == 0) {
+                    exp10--;
+                } else if (ndig < 19) {
                     mant = mant * 10ULL + (unsigned long long)d;
                     ndig++;
                     exp10--;
@@ -2117,7 +2165,7 @@ static int rt_scan_float(struct rt_scan *in, int width, double *out) {
     }
 }
 
-static int rt_vscan(struct rt_scan *in, const char *fmt, va_list ap) {
+static int rt_vscan_core(struct rt_scan *in, const char *fmt, va_list ap) {
     int assigned = 0;
     int completed = 0;
 
@@ -2195,8 +2243,12 @@ static int rt_vscan(struct rt_scan *in, const char *fmt, va_list ap) {
             } else {
                 len = RT_LEN_L;
             }
-        } else if (*fmt == 'z' || *fmt == 't' || *fmt == 'j') {
+        } else if (*fmt == 'z' || *fmt == 't') {
             len = RT_LEN_Z;
+            fmt++;
+        } else if (*fmt == 'j') {
+            /* ISO C99: j is intmax_t/uintmax_t, which is 64-bit here. */
+            len = RT_LEN_LL;
             fmt++;
         } else if (*fmt == 'L') {
             len = RT_LEN_LD;
@@ -2220,11 +2272,11 @@ static int rt_vscan(struct rt_scan *in, const char *fmt, va_list ap) {
                 if (w == 8)
                     len = RT_LEN_HH;
                 else if (w == 16)
-                    len = RT_LEN_H;
+                    len = is_float ? RT_LEN_NONE : RT_LEN_H;
                 else if (w == 32)
                     len = RT_LEN_NONE;
                 else if (w == 64)
-                    len = is_float ? RT_LEN_L : RT_LEN_LL;
+                    len = RT_LEN_LL;
             } else {
                 fmt = save;
             }
@@ -2415,12 +2467,14 @@ static int rt_vscan(struct rt_scan *in, const char *fmt, va_list ap) {
                 return assigned;
             }
             for (;;) {
+                if (n >= maxw)
+                    break;
                 int c = rt_scan_get(in);
                 if (c == RT_SCAN_EOF) {
                     hit_eof = 1;
                     break;
                 }
-                if (rt_scan_space(c) || n >= maxw) {
+                if (rt_scan_space(c)) {
                     rt_scan_unget(in, c);
                     break;
                 }
@@ -2473,6 +2527,8 @@ static int rt_vscan(struct rt_scan *in, const char *fmt, va_list ap) {
 
             dst = suppress ? NULL : va_arg(ap, char *);
             for (;;) {
+                if (n >= maxw)
+                    break;
                 int c = rt_scan_get(in);
                 int inset;
                 if (c == RT_SCAN_EOF) {
@@ -2482,7 +2538,7 @@ static int rt_vscan(struct rt_scan *in, const char *fmt, va_list ap) {
                 inset = (set[c >> 3] >> (c & 7)) & 1;
                 if (invert)
                     inset = !inset;
-                if (!inset || n >= maxw) {
+                if (!inset) {
                     rt_scan_unget(in, c);
                     break;
                 }
@@ -2517,6 +2573,16 @@ static int rt_vscan(struct rt_scan *in, const char *fmt, va_list ap) {
         }
     }
     return assigned;
+}
+
+static int rt_vscan(struct rt_scan *in, const char *fmt, va_list ap) {
+    int rc = rt_vscan_core(in, fmt, ap);
+    if (in->fp && in->npush > 0) {
+        for (int i = 0; i < in->npush; i++)
+            (void)ungetc((int)in->push[i], in->fp);
+        in->npush = 0;
+    }
+    return rc;
 }
 
 int vsscanf(const char *s, const char *fmt, va_list ap) {

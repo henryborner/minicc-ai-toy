@@ -3301,6 +3301,20 @@ int cc_eval_const_fp(CcState *cc, Node *n, double *out)
     }
 }
 
+/* On i386, `unsigned int` / `unsigned long` arithmetic wraps modulo 2^32,
+ * never 2^64.  The evaluator does all arithmetic in uint64_t, so a result
+ * whose (promoted) type is a 32-bit unsigned integer must be truncated
+ * back to 32 bits; otherwise `0u - 1u` would yield 0xFFFFFFFFFFFFFFFFULL
+ * instead of 0xFFFFFFFFu, corrupting _Static_assert, enum values and
+ * static initialisers.  Wide _BitInt types keep their full width and are
+ * handled separately by cast_int_value(). */
+static int64_t cval_trunc_type(int64_t v, Type *ty)
+{
+    if (ty && ty->kind != TY_BITINT && ty->size == 4 && ty->is_unsigned)
+        return (int64_t)((uint64_t)v & 0xFFFFFFFFULL);
+    return v;
+}
+
 int cc_eval_const(CcState *cc, Node *n, int64_t *out, int *is_unsigned)
 {
     int64_t a;
@@ -3364,6 +3378,7 @@ int cc_eval_const(CcState *cc, Node *n, int64_t *out, int *is_unsigned)
         if (!cc_eval_const(cc, n->lhs, &a, &ua))
             return 0;
         *out = cast_int_value(a, n->cast_ty, &uns);
+        *out = cval_trunc_type(*out, n->cast_ty);
         *is_unsigned = uns;
         return 1;
     }
@@ -3395,6 +3410,8 @@ int cc_eval_const(CcState *cc, Node *n, int64_t *out, int *is_unsigned)
         }
         if (n->type && n->type->kind == TY_BITINT)
             *out = cast_int_value(*out, n->type, is_unsigned);
+        else
+            *out = cval_trunc_type(*out, n->type);
         return 1;
     case ND_BIN: {
         int width = (n->type && n->type->size == 8) ? 64 : 32;
@@ -3511,15 +3528,33 @@ int cc_eval_const(CcState *cc, Node *n, int64_t *out, int *is_unsigned)
         case OP_MUL: *out = (int64_t)((uint64_t)a * (uint64_t)b); break;
         case OP_DIV:
             if (b == 0) {
+                if ((n->lhs && n->lhs->type && cc_is_float(n->lhs->type)) ||
+                    (n->rhs && n->rhs->type && cc_is_float(n->rhs->type)))
+                    return 0;   /* IEEE-754: x/0 is +/-Inf, not an error */
                 cc_error(cc, n->file, n->line, n->col, "division by zero");
                 return 0;
+            }
+            if (!uns && a == (int64_t)((uint64_t)1 << 63) && b == -1) {
+                /* INT64_MIN / -1 overflows int64_t.  Wrap to INT64_MIN
+                 * instead of trapping with a hardware SIGFPE. */
+                *out = a;
+                break;
             }
             *out = uns ? (int64_t)((uint64_t)a / (uint64_t)b) : a / b;
             break;
         case OP_MOD:
             if (b == 0) {
+                if ((n->lhs && n->lhs->type && cc_is_float(n->lhs->type)) ||
+                    (n->rhs && n->rhs->type && cc_is_float(n->rhs->type)))
+                    return 0;   /* IEEE-754 remainder with 0 is not fatal */
                 cc_error(cc, n->file, n->line, n->col, "division by zero");
                 return 0;
+            }
+            if (!uns && a == (int64_t)((uint64_t)1 << 63) && b == -1) {
+                /* INT64_MIN % -1 is 0 mathematically but traps in hardware
+                 * (SIGFPE); compute it without performing the division. */
+                *out = 0;
+                break;
             }
             *out = uns ? (int64_t)((uint64_t)a % (uint64_t)b) : a % b;
             break;
@@ -3558,6 +3593,8 @@ int cc_eval_const(CcState *cc, Node *n, int64_t *out, int *is_unsigned)
         }
         if (n->type && n->type->kind == TY_BITINT)
             *out = cast_int_value(*out, n->type, &uns);
+        else
+            *out = cval_trunc_type(*out, n->type);
         *is_unsigned = uns;
         return 1;
     }
@@ -3821,8 +3858,12 @@ static Node *make_bin_raw(Parser *p, Op op, Node *l, Node *r, Token *tok)
             n->type = p->cc->ty_int;
             return n;
         }
-        if ((op == OP_DIV || op == OP_MOD) && r->kind == ND_NUM && r->ival == 0)
-            perrf(p, tok, "division by zero");
+        /* Never diagnose division by zero while building the expression:
+         * the divisor may be floating point (`1.0 / 0` is +Inf), a wide
+         * _BitInt whose low 64 bits are zero while higher limbs are not
+         * (`(unsigned _BitInt(128))1 << 64`), or inside an unevaluated
+         * branch (`0 ? 1/0 : 42`, `sizeof(1/0)`).  Constant evaluation
+         * diagnoses an active integer division by zero instead. */
         n->type = usual_arith(p->cc, lt, rt);
         return n;
     case OP_SHL:
@@ -5223,7 +5264,10 @@ static Node *parse_atomic_builtin(Parser *p, Token *tok)
     if (!atomic_size_supported(vt))
         perrf(p, tok, "atomic type of size %d is not supported",
               vt ? vt->size : 0);
-    if (vt->kind != TY_PTR && !cc_is_integer(vt))
+    if (vt->kind != TY_PTR && !cc_is_integer(vt) &&
+        !(cc_is_float(vt) &&
+          (op == AT_INIT || op == AT_LOAD || op == AT_STORE ||
+           op == AT_XCHG || op == AT_CMPXCHG)))
         perrf(p, tok, "atomic type must be an integer or pointer type");
 
     n->lhs = obj;
@@ -5888,15 +5932,10 @@ static Node *parse_postfix_ops(Parser *p, Node *e)
 
         if (at(p, TK_INC) || at(p, TK_DEC)) {
             Op op = at(p, TK_INC) ? OP_POST_INC : OP_POST_DEC;
-            Node *n;
             if (!is_modifiable(e))
                 perrf(p, t, "postfix ++/-- requires a modifiable lvalue");
             advance(p);
-            n = new_node(p, ND_UN, t);
-            n->op = op;
-            n->lhs = e;
-            n->type = e->type;
-            e = n;
+            e = make_unary(p, op, e, t);
             continue;
         }
 

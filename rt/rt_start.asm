@@ -53,7 +53,7 @@ _start:
         ; The kernel pushes argc at [esp] and argv at [esp+4] below 0x500000
         ; (the 64 KiB user stack lives at 0x4F0000..0x500000 in M13b).
         xor     eax, eax
-        xor     edx, edx
+        mov     edx, rt_empty_argv
         cmp     esp, 0x00500000
         jae     .no_args
         mov     eax, [esp]
@@ -91,3 +91,6 @@ _start:
         align 4
 rt_fpu_cw:
         dw      0x027F
+        align 4
+rt_empty_argv:
+        dd      0

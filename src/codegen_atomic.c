@@ -443,13 +443,17 @@ static void at_rmw64(CgGen *g, Node *obj, int obj_is_ptr, Node *val,
 /* 64-bit store / exchange.  EDI = address, value is in EDX:EAX on entry to
  * the helper (saved on the stack by the caller).  When `want_value` is set
  * the desired value is returned in EDX:EAX, otherwise the old value. */
+static void at_eval_bits(CgGen *g, Node *val, Type *vt);
+static void at_st0_to_gp(CgGen *g, Type *vt);
+static void at_gp_to_st0(CgGen *g, Type *vt);
+
 static void at_store64_value(CgGen *g, Node *obj, int obj_is_ptr, Node *val,
                              Type *vt, int want_old)
 {
     at_eval_addr(g, obj, obj_is_ptr);
     at_save_callee64(g);
     at_mov_edi_eax(g);
-    cg_i64_eval_any(g, val);
+    at_eval_bits(g, val, vt);
     at_push_edx(g);
     at_push_eax(g);                              /* desired at [esp] */
     at_xor_eax_eax(g);
@@ -494,7 +498,7 @@ static void at_cmpxchg64(CgGen *g, Node *obj, Node *expected, Node *desired,
     emit8(g, 0x04);                              /* edx = expected[1] */
     at_push_edx(g);
     at_push_eax(g);                              /* expected saved */
-    cg_i64_eval_any(g, desired);
+    at_eval_bits(g, desired, vt);
     at_mov_ebx_eax(g);
     at_mov_ecx_edx(g);
     at_pop_eax(g);
@@ -526,8 +530,14 @@ static void at_cmpxchg32(CgGen *g, Node *obj, Node *expected, Node *desired,
     at_push_eax(g);                              /* object address */
     cg_gen_expr(g, expected);
     at_push_eax(g);                              /* expected pointer */
-    cg_gen_expr(g, desired);
-    cg_convert_to(g, vt, desired->type);
+    if (cg_fp_type(vt)) {
+        cg_gen_expr(g, desired);
+        cg_fp_convert(g, vt, desired ? desired->type : NULL);
+        at_st0_to_gp(g, vt);
+    } else {
+        cg_gen_expr(g, desired);
+        cg_convert_to(g, vt, desired->type);
+    }
     at_mov_edx_eax(g);                           /* edx = desired */
     at_pop_eax(g);                               /* eax = expected ptr */
     at_mov_ecx_eax(g);
@@ -553,6 +563,72 @@ static void at_cmpxchg32(CgGen *g, Node *obj, Node *expected, Node *desired,
 }
 
 /* ------------------------------------------------------------------ */
+/* IEEE-754 bit shuttles: ST(0) <-> EDX:EAX                            */
+/* ------------------------------------------------------------------ */
+
+/* Pop ST(0) as raw bits into EAX (4-byte float) or EDX:EAX (8-byte
+ * double / long double).  The x87 stack is left one slot shallower; the
+ * temporary stack slot is always balanced by the matching pop. */
+static void at_st0_to_gp(CgGen *g, Type *vt)
+{
+    if (vt->size == 4) {
+        emit8(g, 0x83);
+        emit8(g, 0xEC);
+        emit8(g, 0x04);                          /* sub esp, 4 */
+        emit8(g, 0xD9);
+        emit8(g, 0x1C);
+        emit8(g, 0x24);                          /* fstps [esp] */
+        emit8(g, 0x58);                          /* pop eax */
+    } else {
+        emit8(g, 0x83);
+        emit8(g, 0xEC);
+        emit8(g, 0x08);                          /* sub esp, 8 */
+        emit8(g, 0xDD);
+        emit8(g, 0x1C);
+        emit8(g, 0x24);                          /* fstpl [esp] */
+        emit8(g, 0x58);                          /* pop eax */
+        emit8(g, 0x5A);                          /* pop edx */
+    }
+}
+
+/* Push raw bits from EAX (4-byte) or EDX:EAX (8-byte) onto ST(0). */
+static void at_gp_to_st0(CgGen *g, Type *vt)
+{
+    if (vt->size == 4) {
+        emit8(g, 0x50);                          /* push eax */
+        emit8(g, 0xD9);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                          /* flds [esp] */
+        emit8(g, 0x83);
+        emit8(g, 0xC4);
+        emit8(g, 0x04);                          /* add esp, 4 */
+    } else {
+        emit8(g, 0x52);                          /* push edx */
+        emit8(g, 0x50);                          /* push eax */
+        emit8(g, 0xDD);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                          /* fldl [esp] */
+        emit8(g, 0x83);
+        emit8(g, 0xC4);
+        emit8(g, 0x08);                          /* add esp, 8 */
+    }
+}
+
+/* Evaluate `val`, convert it to `vt` and leave its raw bits in EDX:EAX.
+ * Floating point values travel through ST(0), never through the integer
+ * conversion helpers (which would truncate them). */
+static void at_eval_bits(CgGen *g, Node *val, Type *vt)
+{
+    if (cg_fp_type(vt)) {
+        cg_gen_expr(g, val);
+        cg_fp_convert(g, vt, val ? val->type : NULL);
+        at_st0_to_gp(g, vt);
+    } else {
+        cg_i64_eval_any(g, val);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Public entry points                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -567,6 +643,8 @@ void cg_gen_atomic_load(CgGen *g, Node *n)
         at_mov_edi_eax(g);
         at_load64_edi(g);
         at_restore_callee64(g);
+        if (cg_fp_type(vt))
+            at_gp_to_st0(g, vt);
         return;
     }
     cg_gen_addr(g, n);
@@ -588,13 +666,23 @@ void cg_gen_atomic_assign(CgGen *g, Node *n)
     if (n->op == OP_ASSIGN) {
         if (vt->size == 8) {
             at_store64_value(g, lhs, 0, rhs, vt, 0);
+            if (cg_fp_type(vt))
+                at_gp_to_st0(g, vt);
         } else {
             at_eval_addr(g, lhs, 0);
             at_push_eax(g);
-            cg_gen_expr(g, rhs);
-            cg_convert_to(g, vt, rhs ? rhs->type : NULL);
+            if (cg_fp_type(vt)) {
+                cg_gen_expr(g, rhs);
+                cg_fp_convert(g, vt, rhs ? rhs->type : NULL);
+                at_st0_to_gp(g, vt);
+            } else {
+                cg_gen_expr(g, rhs);
+                cg_convert_to(g, vt, rhs ? rhs->type : NULL);
+            }
             at_pop_ecx(g);
             at_store32(g, vt);
+            if (cg_fp_type(vt))
+                at_gp_to_st0(g, vt);
         }
         return;
     }
@@ -681,16 +769,29 @@ void cg_gen_atomic_expr(CgGen *g, Node *n)
         if (vt->size == 8) {
             at_eval_addr(g, obj, 1);
             at_push_eax(g);
-            cg_i64_eval_any(g, n->rhs);
+            at_eval_bits(g, n->rhs, vt);
             at_pop_ecx(g);
-            cg_store_ecx(g, vt);
+            if (cg_fp_type(vt)) {
+                emit8(g, 0x89); emit8(g, 0x01);              /* mov [ecx], eax */
+                emit8(g, 0x89); emit8(g, 0x51); emit8(g, 4); /* mov [ecx+4], edx */
+            } else {
+                cg_store_ecx(g, vt);
+            }
         } else {
             at_eval_addr(g, obj, 1);
             at_push_eax(g);
-            cg_gen_expr(g, n->rhs);
-            cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
-            at_pop_ecx(g);
-            cg_store_ecx(g, vt);
+            if (cg_fp_type(vt)) {
+                cg_gen_expr(g, n->rhs);
+                cg_fp_convert(g, vt, n->rhs ? n->rhs->type : NULL);
+                at_st0_to_gp(g, vt);
+                at_pop_ecx(g);
+                emit8(g, 0x89); emit8(g, 0x01);              /* mov [ecx], eax */
+            } else {
+                cg_gen_expr(g, n->rhs);
+                cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
+                at_pop_ecx(g);
+                cg_store_ecx(g, vt);
+            }
         }
         return;
 
@@ -701,6 +802,8 @@ void cg_gen_atomic_expr(CgGen *g, Node *n)
             at_mov_edi_eax(g);
             at_load64_edi(g);
             at_restore_callee64(g);
+            if (cg_fp_type(vt))
+                at_gp_to_st0(g, vt);
         } else {
             at_eval_addr(g, obj, 1);
             at_mov_ecx_eax(g);
@@ -714,8 +817,14 @@ void cg_gen_atomic_expr(CgGen *g, Node *n)
         } else {
             at_eval_addr(g, obj, 1);
             at_push_eax(g);
-            cg_gen_expr(g, n->rhs);
-            cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
+            if (cg_fp_type(vt)) {
+                cg_gen_expr(g, n->rhs);
+                cg_fp_convert(g, vt, n->rhs ? n->rhs->type : NULL);
+                at_st0_to_gp(g, vt);
+            } else {
+                cg_gen_expr(g, n->rhs);
+                cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
+            }
             at_pop_ecx(g);
             at_store32(g, vt);
         }
@@ -724,13 +833,23 @@ void cg_gen_atomic_expr(CgGen *g, Node *n)
     case AT_XCHG:
         if (vt->size == 8) {
             at_store64_value(g, obj, 1, n->rhs, vt, 1);
+            if (cg_fp_type(vt))
+                at_gp_to_st0(g, vt);
         } else {
             at_eval_addr(g, obj, 1);
             at_push_eax(g);
-            cg_gen_expr(g, n->rhs);
-            cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
+            if (cg_fp_type(vt)) {
+                cg_gen_expr(g, n->rhs);
+                cg_fp_convert(g, vt, n->rhs ? n->rhs->type : NULL);
+                at_st0_to_gp(g, vt);
+            } else {
+                cg_gen_expr(g, n->rhs);
+                cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
+            }
             at_pop_ecx(g);
             at_exchange32(g, vt);
+            if (cg_fp_type(vt))
+                at_gp_to_st0(g, vt);
         }
         return;
 

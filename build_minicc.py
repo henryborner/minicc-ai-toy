@@ -378,6 +378,7 @@ SLIM_PUBLIC_FUNCTIONS = [
     "exit", "_Exit", "abort",
     # rt_slim_libc.c - 64-bit compiler helpers
     "__udivdi3", "__umoddi3", "__divdi3", "__moddi3",
+    "__ashldi3", "__lshrdi3", "__ashrdi3",
     # rt_minios.c - MiniOS canvas / task API
     "minios_ticks_ms", "minios_sleep_ms", "minios_spawn",
     "minios_spawn_args", "minios_wait",
@@ -420,6 +421,7 @@ RT_CFLAGS = [
     "-m80387",
     "-Wall",
     "-Wextra",
+    "-Werror",
     f"-I{RT_INCLUDE}",
     f"-I{RT}",
 ]
@@ -835,6 +837,7 @@ def build_cc(stage_to_c_build: bool = False) -> Path:
         ld,
         "-m", "elf_i386",
         "--gc-sections",
+        "--icf=all",
         "-T", str(RT / "cc_linker.ld"),
         "-o", str(CC_ELF),
         *map(str, objects),

@@ -1747,6 +1747,10 @@ static int asm_shift(AsmCtx *c, const char *m, int sfx, AOp *o, int n)
     w = a_w(&o[0], sfx);
     a_prefix(c, &o[0], w);
     if (o[1].kind == AOP_REG) {
+        if (o[1].reg != 1 || o[1].width != 1) {
+            cg_err(c->g, c->n, "shift/rotate count must be %%cl");
+            return 0;
+        }
         a_emit(c, (unsigned int)(w == 1 ? 0xD2 : 0xD3));
         a_modrm(c, digit, &o[0]);
     } else if (o[1].kind == AOP_IMM) {
@@ -1899,7 +1903,7 @@ static int asm_movx(AsmCtx *c, const char *m, AOp *o, int n)
         cg_err(c->g, c->n, "%s destination must be 16/32-bit", m);
         return 0;
     }
-    a_prefix(c, NULL, dstw);
+    a_prefix(c, &o[1], dstw);
     a_emit(c, 0x0F);
     a_emit(c, (unsigned int)opc);
     a_modrm(c, o[0].reg, &o[1]);
@@ -1933,11 +1937,13 @@ static int asm_mov(AsmCtx *c, int sfx, AOp *o, int n)
         return 1;
     }
     if (o[0].kind == AOP_SEG) {
+        a_prefix(c, &o[1], 0);
         a_emit(c, 0x8E);
         a_modrm(c, o[0].reg, &o[1]);
         return 1;
     }
     if (o[1].kind == AOP_SEG) {
+        a_prefix(c, &o[0], 0);
         a_emit(c, 0x8C);
         a_modrm(c, o[1].reg, &o[0]);
         return 1;
@@ -2184,7 +2190,7 @@ static int asm_loop(AsmCtx *c, const char *m, AOp *o, int n)
 
 static int asm_calljmp(AsmCtx *c, const char *m, AOp *o, int n)
 {
-    int is_call = strcmp(m, "call") == 0;
+    int is_call = strcmp(m, "call") == 0 || strcmp(m, "lcall") == 0;
     int is_far = strcmp(m, "ljmp") == 0 || strcmp(m, "lcall") == 0;
     int indirect, digit;
 
@@ -2438,6 +2444,7 @@ static int x87_iw(const char *sfx, const AOp *m)
 
 static void x87_mem(AsmCtx *c, int op1, int op2, int digit, const AOp *m)
 {
+    a_prefix(c, m, 0);
     if (op1 == 0x9B) {
         a_emit(c, 0x9B);
         a_emit(c, (unsigned int)op2);
@@ -4024,17 +4031,21 @@ static void asm_alloc_ops(CgGen *g, Node *n)
             continue;
         }
         if (is64) {
-            /* M19c: frame slots are negative [ebp+off] offsets, so -1 is the
-             * "no high half" sentinel (not `< 0`). */
-            if (op->slot_hi == -1)
-                cg_err(g, n, "'A' constraint requires a 64-bit operand");
+            /* `A` selects EDX:EAX for a 64-bit value, but EAX only for a
+             * 32-bit value.  Frame slots are negative [ebp+off] offsets, so
+             * -1 is the "no high half" sentinel (not `< 0`). */
             op->reg = 0;
-            op->reg_hi = 2;
-            op->width = 8;
             used[0] = 1;
-            used[2] = 1;
             forced[0] = 1;
-            forced[2] = 1;
+            if (op->slot_hi != -1) {
+                op->reg_hi = 2;
+                op->width = 8;
+                used[2] = 1;
+                forced[2] = 1;
+            } else {
+                op->reg_hi = -1;
+                op->width = 4;
+            }
             continue;
         }
         if (fixed >= 0) {
@@ -4297,8 +4308,11 @@ void cg_gen_asm(CgGen *g, Node *n)
             continue;
         }
         if (op->is_x87) {
-            if (is_in)
+            if (is_in) {
                 cg_fp_gen_expr(g, op->expr);
+                if (op->width == 4 || op->width == 8)
+                    asm_fp_store_slot(g, op->width, op->slot);
+            }
             continue;
         }
         if (is_in) {
@@ -4327,6 +4341,13 @@ void cg_gen_asm(CgGen *g, Node *n)
             if (op->reg_hi >= 0)
                 asm_load_slot_reg(g, op->reg_hi, op->slot_hi);
         }
+    }
+    /* Load x87 inputs last so earlier input evaluations cannot disturb ST(0). */
+    for (i = 0; i < n->asm_nops; i++) {
+        AsmOperand *op = &n->asm_ops[i];
+        int is_in = !op->is_out || strchr(op->cons, '+') != NULL;
+        if (op->is_x87 && is_in && (op->width == 4 || op->width == 8))
+            asm_fp_load_slot(g, op->width, op->slot);
     }
 
     /* 4. Assemble the expanded template. */

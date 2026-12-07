@@ -1132,8 +1132,10 @@ static void cg_emit_binop(CgGen *g, Op op, Type *result_ty, int unsigned_cmp,
     case OP_ADD:
         if (ptr_lhs && !ptr_rhs) {
             if (scale_off) {
+                emit8(g, 0x51);      /* push ecx (preserve lhs pointer) */
                 emit_mov_ecx_ebp_disp(g, scale_off);
                 emit_imul_eax_ecx(g);
+                emit_pop_ecx(g);
             } else if (scale > 1) {
                 emit_imul_eax_eax_imm(g, (unsigned int)scale);
             }
@@ -1158,8 +1160,10 @@ static void cg_emit_binop(CgGen *g, Op op, Type *result_ty, int unsigned_cmp,
         } else {
             if (ptr_lhs) {
                 if (scale_off) {
+                    emit8(g, 0x51);  /* push ecx (preserve lhs pointer) */
                     emit_mov_ecx_ebp_disp(g, scale_off);
                     emit_imul_eax_ecx(g);
+                    emit_pop_ecx(g);
                 } else if (scale > 1) {
                     emit_imul_eax_eax_imm(g, (unsigned int)scale);
                 }
@@ -1573,7 +1577,10 @@ static int cg_direct_rmw(CgGen *g, Node *n, int want_value)
                 v = (unsigned int)t->base->size;
         }
     } else {
-        if (!n->rhs || (n->rhs->type && cg_fp_type(n->rhs->type)))
+        if (!n->rhs ||
+            (n->rhs->type &&
+             (cg_fp_type(n->rhs->type) || cg_cx_type(n->rhs->type) ||
+              cg_i64_type(n->rhs->type) || cc_bitint_wide(n->rhs->type))))
             return 0;
         if (t->kind == TY_PTR) {
             if (!t->base || t->base->is_vla)
@@ -2038,6 +2045,63 @@ static void cg_gen_assign(CgGen *g, Node *n)
         if (ptr_lhs && lt && lt->base && lt->base->is_vla)
             scale_off = lt->base->vla_size_off;
 
+        if (!ptr_lhs && n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
+            /* Integer LHS with floating-point RHS: compute in double and
+             * convert back to LHS integer type (ISO C 6.5.16.2). */
+            cg_gen_addr(g, n->lhs);
+            emit_push_eax(g);
+            emit_mov_ecx_eax(g);
+            cg_load_ecx(g, lt);
+            cg_convert_to(g, lt, lt);
+            cg_fp_convert(g, g->cc->ty_double, lt);
+            emit8(g, 0x83); emit8(g, 0xEC); emit8(g, 0x08); /* sub esp, 8 */
+            emit8(g, 0xDD); emit8(g, 0x1C); emit8(g, 0x24); /* fstp qword [esp] */
+            cg_gen_expr(g, n->rhs);
+            cg_fp_convert(g, g->cc->ty_double, n->rhs->type);
+            emit8(g, 0xDC);
+            if (bop == OP_ADD)      emit8(g, 0x04);         /* fadd qword [esp] */
+            else if (bop == OP_SUB) emit8(g, 0x2C);         /* fsubr qword [esp] */
+            else if (bop == OP_MUL) emit8(g, 0x0C);         /* fmul qword [esp] */
+            else                    emit8(g, 0x3C);         /* fdivr qword [esp] */
+            emit8(g, 0x24);
+            emit8(g, 0x83); emit8(g, 0xC4); emit8(g, 0x08); /* add esp, 8 */
+            cg_fp_convert(g, lt, g->cc->ty_double);
+            emit_pop_ecx(g);
+            cg_store_ecx(g, lt);
+            return;
+        }
+        if (!ptr_lhs && n->rhs && n->rhs->type && cg_i64_type(n->rhs->type) &&
+            (bop == OP_DIV || bop == OP_MOD)) {
+            /* Usual arithmetic conversions widen LHS to 64-bit before / or %. */
+            int is_u = (lt && lt->is_unsigned) || n->rhs->type->is_unsigned;
+            const char *fn = is_u ? (bop == OP_DIV ? "__udivdi3" : "__umoddi3")
+                                  : (bop == OP_DIV ? "__divdi3"  : "__moddi3");
+            cg_gen_addr(g, n->lhs);
+            emit_push_eax(g);
+            emit_mov_ecx_eax(g);
+            cg_load_ecx(g, lt);
+            cg_convert_to(g, lt, lt);
+            emit_push_eax(g);            /* old LHS */
+            cg_i64_eval_any(g, n->rhs);  /* 64-bit RHS in EDX:EAX */
+            emit_pop_ecx(g);             /* old LHS in ECX */
+            emit8(g, 0x52);              /* push edx (rhs hi) */
+            emit_push_eax(g);            /* push eax (rhs lo) */
+            emit_mov_eax_ecx(g);         /* eax = lhs lo */
+            if (lt && lt->is_unsigned) {
+                emit8(g, 0x31); emit8(g, 0xD2); /* xor edx, edx */
+            } else {
+                emit_cdq(g);
+            }
+            emit8(g, 0x52);              /* push edx (lhs hi) */
+            emit_push_eax(g);            /* push eax (lhs lo) */
+            cg_emit_call_name(g, fn, NULL);
+            emit8(g, 0x83); emit8(g, 0xC4); emit8(g, 16);
+            cg_convert_to(g, lt, lt);
+            emit_pop_ecx(g);             /* address */
+            cg_store_ecx(g, lt);
+            return;
+        }
+
         cg_gen_addr(g, n->lhs);
         emit_push_eax(g);
         emit_mov_ecx_eax(g);
@@ -2046,10 +2110,18 @@ static void cg_gen_assign(CgGen *g, Node *n)
         emit_push_eax(g);            /* old value */
         if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type))
             cg_bi_to_scalar(g, n->rhs, lt);
+        else if (n->rhs && n->rhs->type && cg_i64_type(n->rhs->type))
+            cg_i64_eval_any(g, n->rhs);
         else
             cg_gen_expr(g, n->rhs);  /* rhs in EAX */
         emit_pop_ecx(g);             /* old in ECX */
-        cg_emit_binop(g, bop, lt, 0, scale, scale_off, ptr_lhs, 0);
+        {
+            Type *op_ty = lt;
+            if ((bop == OP_DIV || bop == OP_MOD) && n->rhs && n->rhs->type &&
+                n->rhs->type->is_unsigned && lt && !lt->is_unsigned && lt->size >= 4)
+                op_ty = g->cc->ty_uint;
+            cg_emit_binop(g, bop, op_ty, 0, scale, scale_off, ptr_lhs, 0);
+        }
         cg_convert_to(g, lt, lt);
         emit_pop_edx(g);             /* address */
         emit_mov_ecx_edx(g);
@@ -2136,10 +2208,14 @@ static void cg_push_args_rev(CgGen *g, Node *arg, Node *callee, int index)
         }
     } else if (arg->type && cg_cx_type(arg->type) && !cg_cx_type(ty)) {
         cg_cx_to_scalar(g, arg, ty);
-        if (cg_fp_type(ty))
+        if (cg_fp_type(ty)) {
             cg_fp_push_arg(g, ty);
-        else
+        } else if (cg_i64_type(ty)) {
+            emit8(g, 0x52);         /* push edx (high half) */
+            emit8(g, 0x50);         /* push eax (low half) */
+        } else {
             emit_push_eax(g);
+        }
     } else if (type_is_aggregate(ty) || type_is_aggregate(arg->type)) {
         cg_struct_arg(g, arg);
     } else if (cg_fp_type(ty)) {
@@ -2348,12 +2424,20 @@ void cg_bf_read_unit(CgGen *g, Member *m)
     int w = m->bit_width;
     int sgn = cg_bf_signed(m);
 
-    if (ub == 8) {
+    if (ub > 4) {
         uint64_t mask;
 
-        emit8(g, 0x8B);
-        emit8(g, 0x50);
-        emit8(g, 0x04);             /* mov edx, [eax+4] */
+        if (ub == 5) {
+            emit8(g, 0x0F); emit8(g, 0xB6); emit8(g, 0x50); emit8(g, 0x04); /* movzx edx, byte [eax+4] */
+        } else if (ub == 6) {
+            emit8(g, 0x0F); emit8(g, 0xB7); emit8(g, 0x50); emit8(g, 0x04); /* movzx edx, word [eax+4] */
+        } else if (ub == 7) {
+            emit8(g, 0x0F); emit8(g, 0xB6); emit8(g, 0x50); emit8(g, 0x06); /* movzx edx, byte [eax+6] */
+            emit8(g, 0xC1); emit8(g, 0xE2); emit8(g, 16);                   /* shl edx, 16 */
+            emit8(g, 0x66); emit8(g, 0x8B); emit8(g, 0x50); emit8(g, 0x04); /* mov dx, [eax+4] */
+        } else {
+            emit8(g, 0x8B); emit8(g, 0x50); emit8(g, 0x04);                 /* mov edx, [eax+4] */
+        }
         emit8(g, 0x8B);
         emit8(g, 0x00);             /* mov eax, [eax] */
         if (off)
@@ -2382,6 +2466,11 @@ void cg_bf_read_unit(CgGen *g, Member *m)
         emit8(g, 0x0F);
         emit8(g, 0xB7);
         emit8(g, 0x00);             /* movzx eax, word [eax] */
+    } else if (ub == 3) {
+        emit8(g, 0x0F); emit8(g, 0xB7); emit8(g, 0x08);                 /* movzx ecx, word [eax] */
+        emit8(g, 0x0F); emit8(g, 0xB6); emit8(g, 0x40); emit8(g, 0x02); /* movzx eax, byte [eax+2] */
+        emit8(g, 0xC1); emit8(g, 0xE0); emit8(g, 16);                   /* shl eax, 16 */
+        emit8(g, 0x09); emit8(g, 0xC8);                                 /* or eax, ecx */
     } else {
         emit8(g, 0x8B);
         emit8(g, 0x00);             /* mov eax, [eax] */
@@ -2394,6 +2483,14 @@ void cg_bf_read_unit(CgGen *g, Member *m)
         cg_bf_shift_eax(g, 5, off);            /* shr eax, off */
         if (w < 32)
             emit8(g, 0x25), emit32(g, cg_bf_mask(w)); /* and eax, mask */
+    }
+    if (cg_i64_type(m->type)) {
+        if (sgn)
+            emit_cdq(g);
+        else {
+            emit8(g, 0x31);
+            emit8(g, 0xD2);                    /* xor edx, edx */
+        }
     }
 }
 
@@ -2409,7 +2506,7 @@ void cg_bf_store_unit(CgGen *g, Member *m)
     int sgn = cg_bf_signed(m);
     unsigned int mask = cg_bf_mask(w);
 
-    if (ub == 8) {
+    if (ub > 4) {
         uint64_t mask64 = (w >= 64) ? ~(uint64_t)0
                                     : (((uint64_t)1 << w) - 1);
         uint64_t shifted = mask64 << off;
@@ -2430,11 +2527,19 @@ void cg_bf_store_unit(CgGen *g, Member *m)
         emit8(g, 0x4C);
         emit8(g, 0x24);
         emit8(g, 0x08);             /* mov ecx, [esp+8] (address) */
+        if (ub == 5) {
+            emit8(g, 0x0F); emit8(g, 0xB6); emit8(g, 0x51); emit8(g, 0x04); /* movzx edx, byte [ecx+4] */
+        } else if (ub == 6) {
+            emit8(g, 0x0F); emit8(g, 0xB7); emit8(g, 0x51); emit8(g, 0x04); /* movzx edx, word [ecx+4] */
+        } else if (ub == 7) {
+            emit8(g, 0x0F); emit8(g, 0xB6); emit8(g, 0x51); emit8(g, 0x06); /* movzx edx, byte [ecx+6] */
+            emit8(g, 0xC1); emit8(g, 0xE2); emit8(g, 16);                   /* shl edx, 16 */
+            emit8(g, 0x66); emit8(g, 0x8B); emit8(g, 0x51); emit8(g, 0x04); /* mov dx, [ecx+4] */
+        } else {
+            emit8(g, 0x8B); emit8(g, 0x51); emit8(g, 0x04);                 /* mov edx, [ecx+4] (old hi) */
+        }
         emit8(g, 0x8B);
         emit8(g, 0x01);             /* mov eax, [ecx] (old lo) */
-        emit8(g, 0x8B);
-        emit8(g, 0x51);
-        emit8(g, 0x04);             /* mov edx, [ecx+4] (old hi) */
         emit8(g, 0x25);
         emit32(g, (unsigned int)~shifted);
         emit8(g, 0x81);
@@ -2449,9 +2554,17 @@ void cg_bf_store_unit(CgGen *g, Member *m)
         emit8(g, 0x04);             /* or edx, [esp+4] */
         emit8(g, 0x89);
         emit8(g, 0x01);             /* mov [ecx], eax */
-        emit8(g, 0x89);
-        emit8(g, 0x51);
-        emit8(g, 0x04);             /* mov [ecx+4], edx */
+        if (ub == 5) {
+            emit8(g, 0x88); emit8(g, 0x51); emit8(g, 0x04);                 /* mov [ecx+4], dl */
+        } else if (ub == 6) {
+            emit8(g, 0x66); emit8(g, 0x89); emit8(g, 0x51); emit8(g, 0x04); /* mov [ecx+4], dx */
+        } else if (ub == 7) {
+            emit8(g, 0x66); emit8(g, 0x89); emit8(g, 0x51); emit8(g, 0x04); /* mov [ecx+4], dx */
+            emit8(g, 0xC1); emit8(g, 0xEA); emit8(g, 16);                   /* shr edx, 16 */
+            emit8(g, 0x88); emit8(g, 0x51); emit8(g, 0x06);                 /* mov [ecx+6], dl */
+        } else {
+            emit8(g, 0x89); emit8(g, 0x51); emit8(g, 0x04);                 /* mov [ecx+4], edx */
+        }
         emit8(g, 0x83);
         emit8(g, 0xC4);
         emit8(g, 8);                /* add esp, 8 */
@@ -2488,6 +2601,10 @@ void cg_bf_store_unit(CgGen *g, Member *m)
         emit8(g, 0x0F);
         emit8(g, 0xB7);
         emit8(g, 0x01);                     /* movzx eax, word [ecx] */
+    } else if (ub == 3) {
+        emit8(g, 0x0F); emit8(g, 0xB6); emit8(g, 0x41); emit8(g, 0x02); /* movzx eax, byte [ecx+2] */
+        emit8(g, 0xC1); emit8(g, 0xE0); emit8(g, 16);                   /* shl eax, 16 */
+        emit8(g, 0x66); emit8(g, 0x8B); emit8(g, 0x01);                 /* mov ax, [ecx] */
     } else {
         emit8(g, 0x8B);
         emit8(g, 0x01);                     /* mov eax, [ecx] (old) */
@@ -2503,6 +2620,12 @@ void cg_bf_store_unit(CgGen *g, Member *m)
         emit8(g, 0x66);
         emit8(g, 0x89);
         emit8(g, 0x01);                     /* mov [ecx], ax */
+    } else if (ub == 3) {
+        emit8(g, 0x66); emit8(g, 0x89); emit8(g, 0x01);                 /* mov [ecx], ax */
+        emit_push_eax(g);
+        emit8(g, 0xC1); emit8(g, 0xE8); emit8(g, 16);                   /* shr eax, 16 */
+        emit8(g, 0x88); emit8(g, 0x41); emit8(g, 0x02);                 /* mov [ecx+2], al */
+        emit_pop_eax(g);
     } else {
         emit8(g, 0x89);
         emit8(g, 0x01);                     /* mov [ecx], eax */
@@ -2514,6 +2637,14 @@ void cg_bf_store_unit(CgGen *g, Member *m)
     if (sgn && w < 32) {
         cg_bf_shift_eax(g, 4, 32 - w);      /* shl eax, 32-width */
         cg_bf_shift_eax(g, 7, 32 - w);      /* sar eax, 32-width */
+    }
+    if (cg_i64_type(m->type)) {
+        if (sgn)
+            emit_cdq(g);
+        else {
+            emit8(g, 0x31);
+            emit8(g, 0xD2);                 /* xor edx, edx */
+        }
     }
 }
 
@@ -2530,10 +2661,24 @@ static void cg_gen_bf_assign32(CgGen *g, Node *n)
 
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
-        emit_push_eax(g);
+        if (n->assign_off)
+            emit_mov_ebp_disp_eax(g, n->assign_off);
+        else
+            emit_push_eax(g);
         cg_gen_expr(g, n->rhs);
         cg_convert_to(g, m->type, n->rhs ? n->rhs->type : NULL);
-        emit_pop_ecx(g);
+        if (cg_bf_unit_size(m) > 4) {
+            if (cg_bf_signed(m))
+                emit_cdq(g);
+            else {
+                emit8(g, 0x31);
+                emit8(g, 0xD2);     /* xor edx, edx */
+            }
+        }
+        if (n->assign_off)
+            emit_mov_ecx_ebp_disp(g, n->assign_off);
+        else
+            emit_pop_ecx(g);
         cg_bf_store_unit(g, m);
         return;
     }
@@ -2556,6 +2701,14 @@ static void cg_gen_bf_assign32(CgGen *g, Node *n)
         cg_gen_expr(g, n->rhs);
         emit_pop_ecx(g);             /* old -> ECX */
         cg_emit_binop(g, bop, m->type, 0, 1, 0, 0, 0);
+        if (cg_bf_unit_size(m) > 4) {
+            if (cg_bf_signed(m))
+                emit_cdq(g);
+            else {
+                emit8(g, 0x31);
+                emit8(g, 0xD2);
+            }
+        }
         emit_pop_ecx(g);             /* address -> ECX */
         cg_bf_store_unit(g, m);
     }
@@ -2579,6 +2732,14 @@ static void cg_gen_bf_incdec32(CgGen *g, Node *n)
         emit_sub_eax_imm(g, 1);
     else
         emit_add_eax_imm(g, 1);
+    if (cg_bf_unit_size(m) > 4) {
+        if (cg_bf_signed(m))
+            emit_cdq(g);
+        else {
+            emit8(g, 0x31);
+            emit8(g, 0xD2);
+        }
+    }
     if (post) {
         emit8(g, 0x8B);
         emit8(g, 0x4C);
@@ -2641,6 +2802,7 @@ static void cg_store_local_expr(CgGen *g, Sym *s, int off, Type *t,
      * recomputed after the RHS has returned. */
     if (cg_i64_type(t)) {
         cg_i64_eval_any(g, expr);
+        cg_bitint_norm(g, t);
         emit8(g, 0x52);             /* push edx */
         emit_push_eax(g);           /* push eax */
         cg_emit_local_addr(g, s, off);
@@ -2650,6 +2812,8 @@ static void cg_store_local_expr(CgGen *g, Sym *s, int off, Type *t,
     } else {
         if (expr && cg_cx_type(expr->type))
             cg_cx_to_scalar(g, expr, t);
+        else if (expr && expr->type && cc_bitint_wide(expr->type))
+            cg_bi_to_scalar(g, expr, t);
         else {
             cg_gen_expr(g, expr);
             cg_convert_to(g, t, expr ? expr->type : NULL);
@@ -2685,7 +2849,7 @@ static void cg_walk_local_init(CgGen *g, Sym *sym, InitItem *it, Type *t)
             Member *m = it->bf_member;
             cg_emit_local_addr(g, sym, it->offset);
             emit_push_eax(g);
-            if (cg_bf_unit_size(m) == 8)
+            if (cg_bf_unit_size(m) > 4)
                 cg_i64_eval_any(g, it->expr);
             else {
                 cg_gen_expr(g, it->expr);

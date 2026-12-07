@@ -160,12 +160,107 @@ void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
     cg_bi_gen_expr(g, n);               /* address in EAX */
     emit8(g, 0x89);
     emit8(g, 0xC1);                     /* mov ecx, eax */
+
+    if (cg_fp_type(target) && n->type->bitint_width > 64) {
+        /* Convert every 32-bit limb, most significant first, so no limb is
+         * dropped and the signedness of the source is honoured.  The top
+         * limb of a wide _BitInt is already sign-extended, so it loads with
+         * signed `fildl`; every other limb is zero-extended to 64 bits. */
+        int nw = bi_words(n->type);
+        int i;
+
+        if (n->type->is_unsigned) {
+            emit8(g, 0x6A);
+            emit8(g, 0x00);             /* push 0 (high dword) */
+            emit8(g, 0xFF);
+            emit8(g, 0xB1);
+            emit32(g, (unsigned int)((nw - 1) * 4)); /* push [ecx+disp] */
+            emit8(g, 0xDF);
+            emit8(g, 0x2C);
+            emit8(g, 0x24);             /* fild qword [esp] */
+            b_add_esp(g, 8);
+        } else {
+            emit8(g, 0xFF);
+            emit8(g, 0xB1);
+            emit32(g, (unsigned int)((nw - 1) * 4)); /* push dword [ecx+disp] */
+            emit8(g, 0xDB);
+            emit8(g, 0x04);
+            emit8(g, 0x24);             /* fild dword [esp] (signed) */
+            b_add_esp(g, 4);
+        }
+        for (i = nw - 2; i >= 0; i--) {
+            emit8(g, 0x6A);
+            emit8(g, 0x20);             /* push 32 */
+            emit8(g, 0xDB);
+            emit8(g, 0x04);
+            emit8(g, 0x24);             /* fild dword [esp] */
+            b_add_esp(g, 4);
+            emit8(g, 0xD9);
+            emit8(g, 0xC9);             /* fxch st(1) */
+            emit8(g, 0xD9);
+            emit8(g, 0xFD);             /* fscale (acc *= 2^32) */
+            emit8(g, 0xDD);
+            emit8(g, 0xD9);             /* fstp st(1) */
+            emit8(g, 0x6A);
+            emit8(g, 0x00);             /* push 0 (high dword) */
+            emit8(g, 0xFF);
+            emit8(g, 0xB1);
+            emit32(g, (unsigned int)(i * 4)); /* push [ecx+disp] */
+            emit8(g, 0xDF);
+            emit8(g, 0x2C);
+            emit8(g, 0x24);             /* fild qword [esp] */
+            b_add_esp(g, 8);
+            emit8(g, 0xDE);
+            emit8(g, 0xC1);             /* faddp st(1), st */
+        }
+        if (target->kind == TY_FLOAT) {
+            b_sub_esp(g, 8);
+            emit8(g, 0xD9);
+            emit8(g, 0x1C);
+            emit8(g, 0x24);             /* fstp dword [esp] */
+            emit8(g, 0xD9);
+            emit8(g, 0x04);
+            emit8(g, 0x24);             /* fld dword [esp] */
+            b_add_esp(g, 8);
+        } else if (target->kind == TY_DOUBLE) {
+            b_sub_esp(g, 8);
+            emit8(g, 0xDD);
+            emit8(g, 0x1C);
+            emit8(g, 0x24);             /* fstp qword [esp] */
+            emit8(g, 0xDD);
+            emit8(g, 0x04);
+            emit8(g, 0x24);             /* fld qword [esp] */
+            b_add_esp(g, 8);
+        }
+        return;
+    }
+
+    if (cg_fp_type(target) && n->type->bitint_width <= 32) {
+        /* Only EAX is meaningful for widths that fit in one limb. */
+        emit8(g, 0x8B);
+        emit8(g, 0x01);                 /* mov eax, [ecx] */
+        if (!n->type->is_unsigned) {
+            emit8(g, 0xC1);
+            emit8(g, 0xE0);
+            emit8(g, (unsigned int)(32 - n->type->bitint_width)); /* shl eax */
+            emit8(g, 0xC1);
+            emit8(g, 0xF8);
+            emit8(g, (unsigned int)(32 - n->type->bitint_width)); /* sar eax */
+        }
+        cg_convert_to(g, target, n->type->is_unsigned ? g->cc->ty_uint
+                                                      : g->cc->ty_int);
+        return;
+    }
+
     emit8(g, 0x8B);
     emit8(g, 0x01);                     /* mov eax, [ecx] */
     emit8(g, 0x8B);
     emit8(g, 0x51);
     emit8(g, 0x04);                     /* mov edx, [ecx+4] */
-    cg_convert_to(g, target, g->cc->ty_llong);
+    if (cg_fp_type(target) && n->type->is_unsigned)
+        cg_convert_to(g, target, g->cc->ty_ullong);
+    else
+        cg_convert_to(g, target, g->cc->ty_llong);
 }
 
 /* Store `n` converted to `target` through the destination pointer on the
@@ -377,6 +472,54 @@ static void bi_one_temp(CgGen *g, int off, int nw)
         b_mov_ebp_imm(g, off + i * 4, i == 0 ? 1u : 0u);
 }
 
+/* Save the lhs address in EAX for a single-evaluation compound assignment:
+ * into the EBP-relative destination slot when the parser allocated one,
+ * otherwise on the stack (released again by bi_dst_eax). */
+static void bi_save_dst(CgGen *g, Node *n)
+{
+    if (n->assign_off)
+        emit_mov_ebp_disp_eax(g, n->assign_off);
+    else
+        emit_push_eax(g);
+}
+
+/* Load the saved lhs address into ECX.  `depth` is the number of 4-byte
+ * slots pushed above a stack-saved address (ignored for EBP slots). */
+static void bi_dst_ecx(CgGen *g, Node *n, int depth)
+{
+    if (n->assign_off) {
+        emit8(g, 0x8B);
+        emit8(g, 0x8D);
+        emit32(g, (unsigned int)n->assign_off); /* mov ecx, [ebp+disp32] */
+    } else {
+        emit8(g, 0x8B);
+        emit8(g, 0x4C);
+        emit8(g, 0x24);
+        emit8(g, (unsigned int)depth);  /* mov ecx, [esp+depth] */
+    }
+}
+
+/* Load the saved lhs address into EAX without releasing a stack slot. */
+static void bi_dst_eax_peek(CgGen *g, Node *n)
+{
+    if (n->assign_off) {
+        emit_mov_eax_ebp_disp(g, n->assign_off);
+    } else {
+        emit8(g, 0x8B);
+        emit8(g, 0x44);
+        emit8(g, 0x24);
+        emit8(g, 0x00);                 /* mov eax, [esp] */
+    }
+}
+
+/* Leave the saved lhs address in EAX and release a stack slot if used. */
+static void bi_dst_eax(CgGen *g, Node *n)
+{
+    bi_dst_eax_peek(g, n);
+    if (!n->assign_off)
+        b_add_esp(g, 4);
+}
+
 static void bi_gen_assign(CgGen *g, Node *n)
 {
     Type *lt = n->lhs->type;
@@ -396,16 +539,31 @@ static void bi_gen_assign(CgGen *g, Node *n)
             emit8(g, 0x00);             /* mov eax, [eax] */
         }
         emit_push_eax(g);               /* count */
-        cg_gen_addr(g, n->lhs);         /* EAX = address */
+        cg_gen_addr(g, n->lhs);         /* EAX = address (once) */
+        bi_save_dst(g, n);
         b_push_imm(g, lt->is_unsigned ? 1 : 0);
         b_push_imm(g, lt->bitint_width);
-        b_push_esp(g, 8);               /* shift count */
-        emit_push_eax(g);               /* a */
-        emit_push_eax(g);               /* d */
+        if (n->assign_off) {
+            b_push_esp(g, 8);           /* shift count */
+            bi_dst_ecx(g, n, 0);
+            b_push_ecx(g);              /* a */
+            b_push_ecx(g);              /* d */
+        } else {
+            b_push_esp(g, 12);          /* shift count */
+            b_push_esp(g, 12);          /* a */
+            b_push_esp(g, 16);          /* d */
+        }
         b_call_rt(g, n->op == OP_SHL_ASSIGN ? "__bi_shl" : "__bi_shr", n);
-        b_add_esp(g, 20);
-        b_add_esp(g, 4);
-        cg_gen_addr(g, n->lhs);
+        b_add_esp(g, 24);
+        if (n->assign_off) {
+            emit_mov_eax_ebp_disp(g, n->assign_off);
+        } else {
+            emit8(g, 0x8B);
+            emit8(g, 0x44);
+            emit8(g, 0x24);
+            emit8(g, 0x00);             /* mov eax, [esp] (saved address) */
+            b_add_esp(g, 8);            /* saved address + count */
+        }
         return;
     }
 
@@ -413,27 +571,40 @@ static void bi_gen_assign(CgGen *g, Node *n)
     b_push_frame(g, n->bi_tmp1);
     cg_bi_eval_to_ptr(g, n->rhs, lt);
     b_add_esp(g, 4);
-    cg_gen_addr(g, n->lhs);             /* EAX = lhs address */
-    emit8(g, 0x89);
-    emit8(g, 0xC1);                     /* mov ecx, eax (lhs/destination) */
+    cg_gen_addr(g, n->lhs);             /* EAX = lhs address (once) */
+    bi_save_dst(g, n);
 
     if (n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) {
         b_push_imm(g, lt->is_unsigned ? 1 : 0);
         b_push_imm(g, lt->bitint_width);
         b_push_frame(g, n->bi_tmp1);    /* b */
-        b_push_ecx(g);                  /* a = lhs */
-        if (n->op == OP_DIV_ASSIGN) {
-            emit8(g, 0x6A);
-            emit8(g, 0x00);             /* push 0 (remainder) */
-            b_push_ecx(g);              /* q = lhs */
+        if (n->assign_off) {
+            bi_dst_ecx(g, n, 0);
+            b_push_ecx(g);              /* a = lhs */
+            if (n->op == OP_DIV_ASSIGN) {
+                emit8(g, 0x6A);
+                emit8(g, 0x00);         /* push 0 (remainder) */
+                b_push_ecx(g);          /* q = lhs */
+            } else {
+                b_push_ecx(g);          /* r = lhs */
+                emit8(g, 0x6A);
+                emit8(g, 0x00);         /* push 0 (quotient) */
+            }
         } else {
-            b_push_ecx(g);              /* r = lhs */
-            emit8(g, 0x6A);
-            emit8(g, 0x00);             /* push 0 (quotient) */
+            b_push_esp(g, 12);          /* a = saved lhs address */
+            if (n->op == OP_DIV_ASSIGN) {
+                emit8(g, 0x6A);
+                emit8(g, 0x00);         /* push 0 (remainder) */
+                b_push_esp(g, 20);      /* q = saved lhs address */
+            } else {
+                b_push_esp(g, 16);      /* r = saved lhs address */
+                emit8(g, 0x6A);
+                emit8(g, 0x00);         /* push 0 (quotient) */
+            }
         }
         b_call_rt(g, "__bi_divmod", n);
         b_add_esp(g, 24);
-        cg_gen_addr(g, n->lhs);
+        bi_dst_eax(g, n);
         return;
     }
 
@@ -448,17 +619,24 @@ static void bi_gen_assign(CgGen *g, Node *n)
         case OP_XOR_ASSIGN: name = "__bi_xor"; break;
         default:
             cg_err(g, n, "unsupported _BitInt compound assignment");
+            bi_dst_eax(g, n);
             return;
         }
         b_push_imm(g, lt->is_unsigned ? 1 : 0);
         b_push_imm(g, lt->bitint_width);
         b_push_frame(g, n->bi_tmp1);
-        b_push_ecx(g);                  /* a */
-        b_push_ecx(g);                  /* d */
+        if (n->assign_off) {
+            bi_dst_ecx(g, n, 0);
+            b_push_ecx(g);              /* a */
+            b_push_ecx(g);              /* d */
+        } else {
+            b_push_esp(g, 12);          /* a = saved lhs address */
+            b_push_esp(g, 16);          /* d = saved lhs address */
+        }
         b_call_rt(g, name, n);
         b_add_esp(g, 20);
     }
-    cg_gen_addr(g, n->lhs);
+    bi_dst_eax(g, n);
 }
 
 static void bi_gen_incdec(CgGen *g, Node *n)
@@ -469,11 +647,11 @@ static void bi_gen_incdec(CgGen *g, Node *n)
     int dec = (n->op == OP_PRE_DEC || n->op == OP_POST_DEC);
 
     bi_one_temp(g, n->bi_tmp1, nw);
-    cg_gen_addr(g, n->lhs);
-    emit8(g, 0x89);
-    emit8(g, 0xC1);                     /* mov ecx, eax (lhs) */
+    cg_gen_addr(g, n->lhs);             /* evaluated exactly once */
+    bi_save_dst(g, n);
     if (post) {
         int i;
+        bi_dst_eax_peek(g, n);          /* b_load_edx reads [eax+disp] */
         for (i = 0; i < nw; i++) {
             b_load_edx(g, i * 4);
             b_store_edx_ebp(g, n->bi_off + i * 4);
@@ -482,15 +660,24 @@ static void bi_gen_incdec(CgGen *g, Node *n)
     b_push_imm(g, t->is_unsigned ? 1 : 0);
     b_push_imm(g, t->bitint_width);
     b_push_frame(g, n->bi_tmp1);
-    b_push_ecx(g);
-    b_push_ecx(g);
+    if (n->assign_off) {
+        bi_dst_ecx(g, n, 0);
+        b_push_ecx(g);                  /* a */
+        b_push_ecx(g);                  /* d */
+    } else {
+        b_push_esp(g, 12);              /* a = saved lhs address */
+        b_push_esp(g, 16);              /* d = saved lhs address */
+    }
     b_call_rt(g, dec ? "__bi_sub" : "__bi_add", n);
     b_add_esp(g, 20);
 
-    if (post)
+    if (post) {
+        if (!n->assign_off)
+            b_add_esp(g, 4);
         emit_lea_eax_ebp(g, n->bi_off);
-    else
-        cg_gen_addr(g, n->lhs);
+    } else {
+        bi_dst_eax(g, n);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -681,6 +868,7 @@ void cg_bi_gen_expr(CgGen *g, Node *n)
     }
     case ND_COMMA:
         cg_gen_expr(g, n->lhs);
+        cg_fp_discard(g, n->lhs ? n->lhs->type : NULL);
         cg_bi_gen_expr(g, n->rhs);
         return;
     case ND_CALL:

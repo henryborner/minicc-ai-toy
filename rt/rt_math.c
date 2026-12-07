@@ -92,7 +92,7 @@ int __rt_signbit(double x)
 
 /* x87 rounding control: 0 = nearest, 1 = -inf (floor), 2 = +inf (ceil),
  * 3 = truncate toward zero.  The caller's control word is restored. */
-static double rt_rint_mode(double x, unsigned int mode)
+static __attribute__((noinline)) double rt_rint_mode(double x, unsigned int mode)
 {
     double r;
     unsigned short old;
@@ -107,6 +107,35 @@ static double rt_rint_mode(double x, unsigned int mode)
         "fstpl %0\n\t"
         "fldcw %3\n"
         : "=m"(r) : "m"(cw), "m"(x), "m"(old));
+    return r;
+}
+
+/* Round with the *caller's* x87 control word, i.e. the mode selected by
+ * fesetround().  FE_INEXACT may be raised, as rint() is allowed to. */
+static double rt_rint_cur(double x)
+{
+    double r;
+
+    __asm__ volatile ("fldl %1\n\tfrndint\n\tfstpl %0" : "=m"(r) : "m"(x));
+    return r;
+}
+
+/* nearbyint: identical rounding mode handling, but no exception may remain
+ * raised.  fnstenv/fldenv carry both the control and status words, so the
+ * precision exception is masked for the duration of frndint and the status
+ * flags (including any FE_INEXACT it set) are restored afterwards. */
+static __attribute__((noinline)) double rt_nearbyint(double x)
+{
+    double r;
+    unsigned char env[28];              /* 32-bit protected-mode x87 env */
+    unsigned short cw;
+
+    __asm__ volatile ("fnstenv %0" : "=m"(env));
+    __asm__ volatile ("fnstcw %0" : "=m"(cw));
+    cw = (unsigned short)(cw | 0x0020u);        /* mask precision */
+    __asm__ volatile ("fldcw %0" : : "m"(cw));
+    __asm__ volatile ("fldl %1\n\tfrndint\n\tfstpl %0" : "=m"(r) : "m"(x));
+    __asm__ volatile ("fldenv %0" : : "m"(env));
     return r;
 }
 
@@ -161,11 +190,38 @@ static double rt_fprem(double x, double y)
     return r;
 }
 
+/* fsin/fcos/fptan only accept |x| < 2^63; outside that range they set C2
+ * (status bit 10) and leave ST(0) untouched -- and fptan does *not* push the
+ * 1.0 operand in that case.  The macros below therefore test C2 after every
+ * attempt and, when it is set, reduce ST(0) modulo 2*pi with fprem1 and
+ * retry.  The pushed 1.0 of fptan is only popped on a successful attempt. */
+#define RT_X87_REDUCE_2PI \
+    "fldpi\n\t" \
+    "fadd %%st(0), %%st(0)\n\t" \
+    "fxch %%st(1)\n\t" \
+    "2:\n\t" \
+    "fprem1\n\t" \
+    "fnstsw %%ax\n\t" \
+    "testb $0x04, %%ah\n\t" \
+    "jnz 2b\n\t" \
+    "fstp %%st(1)"
+
 static double rt_fsin(double x)
 {
     double r;
 
-    __asm__ volatile ("fldl %1\n\tfsin\n\tfstpl %0" : "=m"(r) : "m"(x));
+    __asm__ volatile (
+        "fldl %1\n\t"
+        "1:\n\t"
+        "fsin\n\t"
+        "fnstsw %%ax\n\t"
+        "testb $0x04, %%ah\n\t"
+        "jz 3f\n\t"
+        RT_X87_REDUCE_2PI "\n\t"
+        "jmp 1b\n\t"
+        "3:\n\t"
+        "fstpl %0"
+        : "=m"(r) : "m"(x) : "ax");
     return r;
 }
 
@@ -173,7 +229,18 @@ static double rt_fcos(double x)
 {
     double r;
 
-    __asm__ volatile ("fldl %1\n\tfcos\n\tfstpl %0" : "=m"(r) : "m"(x));
+    __asm__ volatile (
+        "fldl %1\n\t"
+        "1:\n\t"
+        "fcos\n\t"
+        "fnstsw %%ax\n\t"
+        "testb $0x04, %%ah\n\t"
+        "jz 3f\n\t"
+        RT_X87_REDUCE_2PI "\n\t"
+        "jmp 1b\n\t"
+        "3:\n\t"
+        "fstpl %0"
+        : "=m"(r) : "m"(x) : "ax");
     return r;
 }
 
@@ -183,10 +250,17 @@ static double rt_ftan(double x)
 
     __asm__ volatile (
         "fldl %1\n\t"
+        "1:\n\t"
         "fptan\n\t"
+        "fnstsw %%ax\n\t"
+        "testb $0x04, %%ah\n\t"
+        "jz 3f\n\t"
+        RT_X87_REDUCE_2PI "\n\t"
+        "jmp 1b\n\t"
+        "3:\n\t"
         "fstp %%st(0)\n\t"
         "fstpl %0"
-        : "=m"(r) : "m"(x));
+        : "=m"(r) : "m"(x) : "ax");
     return r;
 }
 
@@ -374,10 +448,16 @@ float truncf(float x)
 double round(double x)
 {
     double a = fabs(x);
+    double t;
 
-    if (a >= 4503599627370496.0)       /* 2^52: already integral */
+    /* NaN, Inf, and |x| >= 2^52 are already integral or non-finite. */
+    if (!(a < 4503599627370496.0))
         return x;
-    return copysign(floor(a + 0.5), x);
+    /* Avoid adding 0.5 directly to a (0.49999999999999994 + 0.5 rounds to 1.0). */
+    t = floor(a);
+    if (a - t >= 0.5)
+        t += 1.0;
+    return copysign(t, x);
 }
 
 float roundf(float x)
@@ -505,9 +585,11 @@ double atan2(double y, double x)
     if (rt_d_isnan(x) || rt_d_isnan(y))
         return rt_d_from_bits(RT_D_NAN);
     if (y == 0.0) {                     /* C requires a signed zero result */
-        if (x >= 0.0)
-            return copysign(0.0, y);
-        return copysign(M_PI, y);
+        /* atan2(+-0, -0) is +-pi: the sign of x decides, so test the sign
+         * bit (x < 0.0 is false for -0.0). */
+        if (rt_d_signbit(x))
+            return copysign(M_PI, y);
+        return copysign(0.0, y);
     }
     return rt_fatan2(y, x);
 }
@@ -654,11 +736,38 @@ static int rt_int_exp(double y)
            (int)((v.u >> (52 - e)) & ((((uint64_t)1) << e) - 1));
 }
 
+/* Classify y's integrality from its raw IEEE-754 bits, avoiding any UB
+ * double->int64 cast: 0 = not an integer, 1 = even integer, 2 = odd integer.
+ * Every finite double with |y| >= 2^53 is an even integer. */
+static int rt_int_class(double y)
+{
+    RtD v;
+    int e;
+
+    v.d = y;
+    if (((v.u >> 52) & 0x7FFu) == 0x7FFu)
+        return 0;                               /* Inf / NaN */
+    if ((v.u & ~((uint64_t)1 << 63)) == 0)
+        return 1;                               /* +-0.0 is even */
+    e = (int)((v.u >> 52) & 0x7FFu) - 1023;
+    if (e < 0)
+        return 0;                               /* 0 < |y| < 1 */
+    if (e >= 53)
+        return 1;                               /* multiple of 2^(e-52) >= 2 */
+    if ((v.u & ((((uint64_t)1) << (52 - e)) - 1)) != 0)
+        return 0;                               /* fractional part */
+    if (e == 0)
+        return 2;                               /* |y| == 1.0, odd */
+    return (int)((v.u >> (52 - e)) & 1u) ? 2 : 1;
+}
+
 double pow(double x, double y)
 {
-    double r = 1.0;
-    double base = x;
-    int neg = 0;
+    double r;
+    double base;
+    double ax;
+    int sign_neg = 0;
+    int yneg;
     int k;
     int n;
 
@@ -669,32 +778,70 @@ double pow(double x, double y)
     if (rt_d_isnan(x) || rt_d_isnan(y))
         return rt_d_from_bits(RT_D_NAN);
 
-    /* Integral exponents use exact repeated squaring so everyday results
-     * such as pow(2, 10) == 1024 compare exactly. */
-    if (y < 0.0) {
-        neg = 1;
-        n = rt_int_exp(-y);
-    } else {
-        n = rt_int_exp(y);
-    }
-    if (n > 0) {
-        k = n;
-        while (k > 0) {
-            if (k & 1)
-                r *= base;
-            base *= base;
-            k >>= 1;
+    if (x == -1.0 && rt_d_isinf(y))
+        return 1.0;
+
+    if (rt_d_isinf(x)) {
+        if (x < 0.0) {
+            int odd = (rt_int_class(y) == 2);
+            if (y > 0.0)
+                return odd ? -rt_d_from_bits(RT_D_INF)
+                           : rt_d_from_bits(RT_D_INF);
+            return odd ? -0.0 : 0.0;
         }
-        return neg ? 1.0 / r : r;
+        return y > 0.0 ? rt_d_from_bits(RT_D_INF) : 0.0;
     }
 
-    if (x == 0.0)
-        return y > 0.0 ? 0.0 : rt_d_from_bits(RT_D_INF);
-    if (x < 0.0)
-        return rt_d_from_bits(RT_D_NAN);
-    if (rt_d_isinf(x))
-        return y > 0.0 ? rt_d_from_bits(RT_D_INF) : 0.0;
-    return rt_exp2_core(y * rt_flog2(x));
+    ax = fabs(x);
+    if (ax == 0.0) {
+        int odd = rt_d_signbit(x) && (rt_int_class(y) == 2);
+        if (y > 0.0)
+            return odd ? -0.0 : 0.0;
+        return odd ? -rt_d_from_bits(RT_D_INF) : rt_d_from_bits(RT_D_INF);
+    }
+    if (x < 0.0) {
+        int cls = rt_int_class(y);
+        if (cls == 0)
+            return rt_d_from_bits(RT_D_NAN);
+        sign_neg = (cls == 2);
+    }
+
+    /* Integral exponents use exact repeated squaring so everyday results
+     * such as pow(2, 10) == 1024 compare exactly.  Any overflow/underflow of
+     * the accumulator (e.g. pow(2.0, -1074)) falls through to the exp2 path
+     * so subnormal results are not flattened to 0 or Inf. */
+    yneg = (y < 0.0);
+    n = rt_int_exp(yneg ? -y : y);
+    if (n > 0) {
+        int bad = 0;
+        double rb = 1.0;
+
+        base = ax;
+        k = n;
+        while (k > 0) {
+            if (k & 1) {
+                rb *= base;
+                if (rt_d_isinf(rb) || rb == 0.0)
+                    bad = 1;
+            }
+            k >>= 1;
+            if (k > 0) {
+                base *= base;
+                if (base == 0.0)
+                    bad = 1;
+            }
+        }
+        if (!bad) {
+            r = yneg ? 1.0 / rb : rb;
+            return sign_neg ? -r : r;
+        }
+    } else {
+        if (ax == 0.0)
+            return y > 0.0 ? 0.0 : rt_d_from_bits(RT_D_INF);
+    }
+
+    r = rt_exp2_core(y * rt_flog2(ax));
+    return sign_neg ? -r : r;
 }
 
 float powf(float x, float y)
@@ -742,8 +889,10 @@ double sinh(double x)
         return x;
     if (ax == 0.0)
         return x;
-    if (ax > 710.0)
-        return copysign(rt_d_from_bits(RT_D_INF), x);
+    if (ax > 709.0) {
+        r = exp(ax - 0.69314718055994530942);
+        return rt_d_signbit(x) ? -r : r;
+    }
     e = exp(ax);
     r = (e - 1.0 / e) * 0.5;
     return rt_d_signbit(x) ? -r : r;
@@ -761,8 +910,8 @@ double cosh(double x)
 
     if (rt_d_isnan(x))
         return x;
-    if (ax > 710.0)
-        return rt_d_from_bits(RT_D_INF);
+    if (ax > 709.0)
+        return exp(ax - 0.69314718055994530942);
     e = exp(ax);
     return (e + 1.0 / e) * 0.5;
 }
@@ -927,28 +1076,22 @@ float expm1f(float x)
 
 double log1p(double x)
 {
+    volatile double u;
+
     if (rt_d_isnan(x))
         return x;
     if (x == -1.0)
         return -rt_d_from_bits(RT_D_INF);
     if (x < -1.0)
         return rt_d_from_bits(RT_D_NAN);
+    if (rt_d_isinf(x))
+        return x;
     if (x == 0.0)
         return x;
-    if (fabs(x) < 0.35) {
-        double term = x;
-        double sum = x;
-        int n;
-
-        for (n = 2; n < 24; n++) {
-            term *= -x;
-            sum += term / (double)n;
-            if (fabs(term / (double)n) < 1e-18)
-                break;
-        }
-        return sum;
-    }
-    return log(1.0 + x);
+    u = 1.0 + x;
+    if (u == 1.0)
+        return x;
+    return log(u) * (x / (u - 1.0));
 }
 
 float log1pf(float x)
@@ -1053,7 +1196,7 @@ float remainderf(float x, float y)
 
 double rint(double x)
 {
-    return rt_rint_mode(x, 0);
+    return rt_rint_cur(x);
 }
 
 float rintf(float x)
@@ -1063,7 +1206,7 @@ float rintf(float x)
 
 double nearbyint(double x)
 {
-    return rt_rint_mode(x, 0);
+    return rt_nearbyint(x);
 }
 
 float nearbyintf(float x)

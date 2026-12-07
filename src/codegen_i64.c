@@ -57,6 +57,13 @@ static void i64_mov_ecx_esp(CgGen *g, int disp)
     emit8(g, (unsigned int)disp);
 }
 
+static void i64_mov_ecx_ebp(CgGen *g, int off)
+{
+    emit8(g, 0x8B);
+    emit8(g, 0x8D);
+    emit32(g, (unsigned int)off);
+}
+
 static void i64_mov_esp_ecx(CgGen *g, int disp)
 {
     emit8(g, 0x89);
@@ -134,9 +141,19 @@ int cg_i64_type(Type *t)
     return t->kind == TY_ENUM && t->size == 8;
 }
 
-/* Materialize any scalar expression as a 64-bit value in EDX:EAX. */
-void cg_i64_eval_any(CgGen *g, Node *n)
+/* Materialize any scalar expression as a 64-bit value in EDX:EAX, honouring
+ * the signedness of `target` (so `double -> unsigned long long` and `_BitInt`
+ * targets convert correctly). */
+static void i64_eval_to(CgGen *g, Node *n, Type *target)
 {
+    Type *dst = target;
+
+    /* `_BitInt(33..64)` targets map onto the matching 64-bit integer type. */
+    if (dst && dst->kind == TY_BITINT)
+        dst = dst->is_unsigned ? g->cc->ty_ullong : g->cc->ty_llong;
+    if (!dst)
+        dst = g->cc->ty_llong;
+
     if (!n) {
         emit8(g, 0x31);
         emit8(g, 0xC0);         /* xor eax, eax */
@@ -146,7 +163,12 @@ void cg_i64_eval_any(CgGen *g, Node *n)
     }
     if (n->type && cc_bitint_wide(n->type)) {
         /* Convert a wide `_BitInt` expression to a 64-bit scalar (M10c). */
-        cg_bi_to_scalar(g, n, g->cc->ty_llong);
+        cg_bi_to_scalar(g, n, dst);
+        return;
+    }
+    if (cg_cx_type(n->type)) {
+        /* `_Complex` real part to a scalar `target`. */
+        cg_cx_to_scalar(g, n, dst);
         return;
     }
     if (cg_i64_type(n->type)) {
@@ -155,7 +177,7 @@ void cg_i64_eval_any(CgGen *g, Node *n)
     }
     if (cg_fp_type(n->type)) {
         cg_gen_expr(g, n);
-        cg_fp_convert(g, g->cc->ty_llong, n->type);
+        cg_fp_convert(g, dst, n->type);
         return;
     }
     cg_gen_expr(g, n);
@@ -165,6 +187,12 @@ void cg_i64_eval_any(CgGen *g, Node *n)
     } else {
         emit8(g, 0x99);         /* cdq */
     }
+}
+
+/* Materialize any scalar expression as a 64-bit value in EDX:EAX. */
+void cg_i64_eval_any(CgGen *g, Node *n)
+{
+    i64_eval_to(g, n, g->cc->ty_llong);
 }
 
 /* ------------------------------------------------------------------ */
@@ -557,14 +585,18 @@ static void i64_gen_assign(CgGen *g, Node *n)
     }
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
-        emit8(g, 0x50);             /* push eax (address) */
-        if (n->rhs && cg_fp_type(n->rhs->type)) {
-            cg_gen_expr(g, n->rhs);
-            cg_fp_convert(g, n->type, n->rhs->type);
-        } else {
-            cg_i64_eval_any(g, n->rhs);
-        }
-        emit8(g, 0x59);             /* pop ecx */
+        /* Keep the destination address in its EBP-relative slot so it
+         * survives a setjmp()/longjmp() on the right-hand side (M11b). */
+        if (n->assign_off)
+            emit_mov_ebp_disp_eax(g, n->assign_off);
+        else
+            emit8(g, 0x50);         /* push eax (address) */
+        i64_eval_to(g, n->rhs, n->type);
+        if (n->assign_off)
+            i64_mov_ecx_ebp(g, n->assign_off);
+        else
+            emit8(g, 0x59);         /* pop ecx */
+        cg_bitint_norm(g, n->type);
         i64_store_ecx(g);
         return;
     }
@@ -574,9 +606,10 @@ static void i64_gen_assign(CgGen *g, Node *n)
     i64_mov_ecx_eax(g);
     i64_load_ecx(g);                /* old value in EDX:EAX */
     i64_push_edx_eax(g);            /* lhs on stack */
-    cg_i64_eval_any(g, n->rhs);     /* rhs in EDX:EAX */
+    i64_eval_to(g, n->rhs, n->type); /* rhs in EDX:EAX */
     i64_binop_stack(g, i64_base_op(n->op), n->type, n);
     emit8(g, 0x59);                 /* pop ecx (address) */
+    cg_bitint_norm(g, n->type);
     i64_store_ecx(g);
 }
 
@@ -618,6 +651,7 @@ static void i64_gen_incdec(CgGen *g, Node *n)
     else
         emit8(g, 0x59);             /* pop ecx (address) */
 
+    cg_bitint_norm(g, n->type);
     i64_store_ecx(g);
 
     if (post) {
@@ -764,6 +798,8 @@ static void i64_gen_expr_raw(CgGen *g, Node *n)
 
     case ND_COMMA:
         cg_gen_expr(g, n->lhs);
+        if (n->lhs && n->lhs->type && cg_fp_type(n->lhs->type))
+            cg_fp_discard(g, n->lhs->type);
         cg_i64_eval_any(g, n->rhs);
         return;
 

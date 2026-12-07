@@ -115,20 +115,33 @@ time_t time(time_t *tloc) {
 }
 
 int timespec_get(struct timespec *ts, int base) {
+    static time_t last_utc_sec = 0;
+    static uint32_t last_utc_ms = 0u;
+    static int have_utc_latch = 0;
     uint32_t ms;
 
     if (!ts)
         return 0;
     ms = sys_ticks_ms();
     if (base == TIME_UTC) {
-        ts->tv_sec = rt_wall_seconds();
+        time_t sec = rt_wall_seconds();
+        if (!have_utc_latch || sec != last_utc_sec) {
+            last_utc_sec = sec;
+            last_utc_ms = ms;
+            have_utc_latch = 1;
+        }
+        uint32_t sub_ms = ms - last_utc_ms;
+        if (sub_ms > 999u)
+            sub_ms = 999u;
+        ts->tv_sec = sec;
+        ts->tv_nsec = (long)sub_ms * 1000000L;
+        return base;
     } else if (base == TIME_MONOTONIC) {
         ts->tv_sec = (time_t)(ms / 1000u);
-    } else {
-        return 0;
+        ts->tv_nsec = (long)(ms % 1000u) * 1000000L;
+        return base;
     }
-    ts->tv_nsec = (long)(ms % 1000u) * 1000000L;
-    return base;
+    return 0;
 }
 
 int timespec_getres(struct timespec *ts, int base) {

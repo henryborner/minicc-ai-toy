@@ -278,17 +278,32 @@ static int rt_digit_value(int c) {
     return -1;
 }
 
+/* True when c is a valid (case-insensitive) hexadecimal digit.  Used to
+ * decide whether a "0x"/"0X" prefix is really a prefix: "0x" followed by a
+ * non-hex character must parse as the digit '0' with endptr at the 'x'. */
+static int rt_is_hex_digit(int c) {
+    int d = rt_digit_value(c);
+    return d >= 0 && d < 16;
+}
+
 static unsigned long rt_parse_ulong(const char *s, char **endptr, int base,
-                                    int *negative, int *any) {
+                                    int *negative, int *any, int *overflow) {
     unsigned long value = 0;
+    unsigned long cutoff;
+    unsigned long cutlim;
     int digit;
 
     *negative = 0;
     *any = 0;
+    *overflow = 0;
     if (endptr)
         *endptr = (char *)s;
     if (!s)
         return 0;
+    if (base != 0 && (base < 2 || base > 36)) {
+        errno = EINVAL;
+        return 0;
+    }
     while (isspace((unsigned char)*s))
         s++;
     if (*s == '+' || *s == '-') {
@@ -296,7 +311,8 @@ static unsigned long rt_parse_ulong(const char *s, char **endptr, int base,
         s++;
     }
     if (base == 0) {
-        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X') &&
+            rt_is_hex_digit((unsigned char)s[2])) {
             base = 16;
             s += 2;
         } else if (s[0] == '0') {
@@ -304,14 +320,24 @@ static unsigned long rt_parse_ulong(const char *s, char **endptr, int base,
         } else {
             base = 10;
         }
-    } else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    } else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') &&
+               rt_is_hex_digit((unsigned char)s[2])) {
         s += 2;
     }
-    if (base < 2 || base > 36)
-        return 0;
 
+    cutoff = ULONG_MAX / (unsigned long)base;
+    cutlim = ULONG_MAX % (unsigned long)base;
     while ((digit = rt_digit_value((unsigned char)*s)) >= 0 && digit < base) {
-        value = value * (unsigned long)base + (unsigned long)digit;
+        if (!*overflow) {
+            if (value > cutoff ||
+                (value == cutoff && (unsigned long)digit > cutlim)) {
+                *overflow = 1;
+                errno = ERANGE;
+                value = ULONG_MAX;
+            } else {
+                value = value * (unsigned long)base + (unsigned long)digit;
+            }
+        }
         *any = 1;
         s++;
     }
@@ -323,33 +349,48 @@ static unsigned long rt_parse_ulong(const char *s, char **endptr, int base,
 unsigned long strtoul(const char *s, char **endptr, int base) {
     int negative;
     int any;
-    unsigned long value = rt_parse_ulong(s, endptr, base, &negative, &any);
+    int overflow;
+    unsigned long value =
+        rt_parse_ulong(s, endptr, base, &negative, &any, &overflow);
 
-    if (!any)
+    if (!any) {
+        if (endptr)
+            *endptr = (char *)s;
         return 0;
+    }
+    if (overflow) {
+        errno = ERANGE;
+        return ULONG_MAX;
+    }
     return negative ? (unsigned long)(0ul - value) : value;
 }
 
 long strtol(const char *s, char **endptr, int base) {
     int negative;
     int any;
-    unsigned long value = rt_parse_ulong(s, endptr, base, &negative, &any);
+    int overflow;
+    unsigned long value =
+        rt_parse_ulong(s, endptr, base, &negative, &any, &overflow);
 
-    if (!any)
+    if (!any) {
+        if (endptr)
+            *endptr = (char *)s;
         return 0;
-    if (!negative && value > (unsigned long)LONG_MAX) {
-        errno = ERANGE;
-        return LONG_MAX;
     }
-    if (negative && value > (unsigned long)LONG_MAX + 1ul) {
+    if (!negative) {
+        if (overflow || value > (unsigned long)LONG_MAX) {
+            errno = ERANGE;
+            return LONG_MAX;
+        }
+        return (long)value;
+    }
+    if (overflow || value > (unsigned long)LONG_MAX + 1ul) {
         errno = ERANGE;
         return LONG_MIN;
     }
-    if (negative)
-        return (value == (unsigned long)LONG_MAX + 1ul)
-                   ? LONG_MIN
-                   : -(long)value;
-    return (long)value;
+    if (value == (unsigned long)LONG_MAX + 1ul)
+        return LONG_MIN;
+    return -(long)value;
 }
 
 int atoi(const char *s) {
@@ -368,32 +409,43 @@ long labs(long v) {
     return v < 0 ? -v : v;
 }
 
+/* Swap two elements of arbitrary size without touching the heap.  The 64-byte
+ * stack chunk keeps the copy loop short even for large elements. */
+static void rt_swap_bytes(unsigned char *a, unsigned char *b, size_t n) {
+    unsigned char tmp[64];
+
+    while (n > 0) {
+        size_t chunk = (n > sizeof(tmp)) ? sizeof(tmp) : n;
+        memcpy(tmp, a, chunk);
+        memcpy(a, b, chunk);
+        memcpy(b, tmp, chunk);
+        a += chunk;
+        b += chunk;
+        n -= chunk;
+    }
+}
+
 void qsort(void *base, size_t nmemb, size_t size,
            int (*compar)(const void *, const void *)) {
     unsigned char *a = (unsigned char *)base;
-    unsigned char *tmp;
     size_t gap;
     size_t i;
     size_t j;
 
     if (!base || !compar || size == 0 || nmemb < 2)
         return;
-    tmp = (unsigned char *)malloc(size);
-    if (!tmp)
-        return;
+    /* Shell sort with in-place byte swaps: no allocation, so it can never
+     * silently skip sorting because malloc() failed. */
     for (gap = nmemb / 2; gap > 0; gap /= 2) {
         for (i = gap; i < nmemb; i++) {
-            memcpy(tmp, a + i * size, size);
             j = i;
             while (j >= gap &&
-                   compar(a + (j - gap) * size, tmp) > 0) {
-                memcpy(a + j * size, a + (j - gap) * size, size);
+                   compar(a + (j - gap) * size, a + j * size) > 0) {
+                rt_swap_bytes(a + (j - gap) * size, a + j * size, size);
                 j -= gap;
             }
-            memcpy(a + j * size, tmp, size);
         }
     }
-    free(tmp);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -641,6 +693,8 @@ long ftell(FILE *fp) {
     return r < 0 ? -1 : (long)r;
 }
 
+static void rt_norm_path(const char *in, char *out, size_t cap);
+
 FILE *fopen(const char *path, const char *mode) {
     FILE *fp;
     int mflags;
@@ -663,10 +717,22 @@ FILE *fopen(const char *path, const char *mode) {
     }
     {
         const char *p;
+        int excl = 0;
         for (p = mode + 1; *p; p++) {
             if (*p == '+') {
                 fflags |= RT_F_READ | RT_F_WRITE;
                 mflags |= O_WRITE;
+            } else if (*p == 'x') {
+                excl = 1;
+            }
+        }
+        if (excl) {
+            char norm[256];
+            struct minios_stat st;
+            rt_norm_path(path, norm, sizeof(norm));
+            if (norm[0] && sys_stat_file(norm, &st) == 0) {
+                errno = EEXIST;
+                return NULL;
             }
         }
     }
@@ -750,6 +816,8 @@ static void rt_put_unsigned(struct rt_out *o, uint64_t value, unsigned base,
     const char *alphabet = upper ? "0123456789ABCDEF" : "0123456789abcdef";
     int n = 0;
     int plen = 0;
+    int zpad;
+    int total_len;
     int pad;
 
     if (prec == 0 && value == 0)
@@ -760,17 +828,18 @@ static void rt_put_unsigned(struct rt_out *o, uint64_t value, unsigned base,
             value /= base;
         } while (value != 0);
     }
-    while (n < prec)
-        digits[n++] = '0';
+    zpad = (prec > n) ? (prec - n) : 0;
     prefix = negative ? '-' : (plus ? '+' : 0);
     plen = prefix ? 1 : 0;
+    total_len = n + zpad + plen;
 
-    pad = width - (n + plen);
+    pad = width - total_len;
     if (pad < 0)
         pad = 0;
     if (left) {
         if (plen)
             rt_emit(o, prefix);
+        rt_emit_repeat(o, '0', zpad);
         while (n > 0)
             rt_emit(o, digits[--n]);
         rt_emit_repeat(o, ' ', pad);
@@ -787,6 +856,7 @@ static void rt_put_unsigned(struct rt_out *o, uint64_t value, unsigned base,
     rt_emit_repeat(o, ' ', pad);
     if (plen)
         rt_emit(o, prefix);
+    rt_emit_repeat(o, '0', zpad);
     while (n > 0)
         rt_emit(o, digits[--n]);
 }
@@ -1109,6 +1179,8 @@ int close(int fd) {
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
+    if (count == 0)
+        return 0;
     if (!buf) {
         errno = EFAULT;
         return -1;
@@ -1173,7 +1245,13 @@ int unlink(const char *path) {
 }
 
 int remove(const char *path) {
-    return unlink(path);
+    if (unlink(path) == 0)
+        return 0;
+    char name[256];
+    rt_norm_path(path, name, sizeof(name));
+    if (name[0] && sys_rmdir(name) == 0)
+        return 0;
+    return -1;
 }
 
 int rename(const char *oldpath, const char *newpath) {
@@ -1203,8 +1281,12 @@ int rename(const char *oldpath, const char *newpath) {
         rt_sync_errno(EIO);
         return -1;
     }
-    if (sys_stat_file(on, &st) < 0 || st.kind == 4u) {
+    if (sys_stat_file(on, &st) < 0) {
         rt_sync_errno(ENOENT);
+        return -1;
+    }
+    if (st.kind == 4u) {
+        errno = EISDIR;
         return -1;
     }
     in = sys_open_ex(on, 0);
@@ -1214,6 +1296,7 @@ int rename(const char *oldpath, const char *newpath) {
     }
     out = sys_open_ex(nn, MINIOS_O_CREAT | MINIOS_O_TRUNC | MINIOS_O_WRITE);
     if (out < 0) {
+        rt_sync_errno(EIO);
         (void)sys_close(in);
         return -1;
     }
@@ -1240,10 +1323,16 @@ int rename(const char *oldpath, const char *newpath) {
     (void)sys_close(in);
     (void)sys_close(out);
     if (left != 0) {
+        rt_sync_errno(EIO);
         (void)sys_unlink(nn);
         return -1;
     }
-    return sys_unlink(on) < 0 ? -1 : 0;
+    if (sys_unlink(on) < 0) {
+        rt_sync_errno(EACCES);
+        (void)sys_unlink(nn);
+        return -1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1337,6 +1426,61 @@ int64_t __moddi3(int64_t a, int64_t b) {
     uint64_t rem = 0;
     (void)rt_udivmod64(rt_abs64(a), rt_abs64(b), &rem);
     return neg ? (int64_t)(0u - rem) : (int64_t)rem;
+}
+
+uint64_t __ashldi3(uint64_t a, int b) {
+    union { uint64_t u; struct { uint32_t lo, hi; } p; } v, r;
+    v.u = a;
+    if (b <= 0)
+        return a;
+    if (b >= 64)
+        return 0;
+    if (b >= 32) {
+        r.p.lo = 0;
+        r.p.hi = v.p.lo << (unsigned)(b - 32);
+    } else {
+        r.p.lo = v.p.lo << (unsigned)b;
+        r.p.hi = (v.p.hi << (unsigned)b) | (v.p.lo >> (unsigned)(32 - b));
+    }
+    return r.u;
+}
+
+uint64_t __lshrdi3(uint64_t a, int b) {
+    union { uint64_t u; struct { uint32_t lo, hi; } p; } v, r;
+    v.u = a;
+    if (b <= 0)
+        return a;
+    if (b >= 64)
+        return 0;
+    if (b >= 32) {
+        r.p.hi = 0;
+        r.p.lo = v.p.hi >> (unsigned)(b - 32);
+    } else {
+        r.p.hi = v.p.hi >> (unsigned)b;
+        r.p.lo = (v.p.lo >> (unsigned)b) | (v.p.hi << (unsigned)(32 - b));
+    }
+    return r.u;
+}
+
+int64_t __ashrdi3(int64_t a, int b) {
+    union { int64_t s; uint64_t u; struct { uint32_t lo; int32_t hi; } p; } v, r;
+    v.s = a;
+    if (b <= 0)
+        return a;
+    if (b >= 64) {
+        uint32_t fill = (v.p.hi < 0) ? 0xFFFFFFFFu : 0u;
+        r.p.lo = fill;
+        r.p.hi = (int32_t)fill;
+        return r.s;
+    }
+    if (b >= 32) {
+        r.p.hi = (v.p.hi < 0) ? -1 : 0;
+        r.p.lo = (uint32_t)(v.p.hi >> (b - 32));
+    } else {
+        r.p.hi = v.p.hi >> b;
+        r.p.lo = (v.p.lo >> (unsigned)b) | ((uint32_t)v.p.hi << (unsigned)(32 - b));
+    }
+    return r.s;
 }
 
 #if defined(__clang__)
