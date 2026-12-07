@@ -1757,22 +1757,22 @@ static void lex_char(Lexer *L, TokenVec *out, StrEnc enc, int line, int col)
     }
 
     if (enc == STR_NONE) {
-        int v = 0;
+        uint32_t v = 0;
         for (i = 0; i < n; i++) {
             unsigned int u = lit_unit(&units, i);
             if (u & LIT_NUMERIC) {
-                v = (v << 8) | (int)((u & 0x7FFFFFFFu) & 0xFFu);
+                v = (v << 8) | ((u & 0x7FFFFFFFu) & 0xFFu);
             } else {
                 Buf tmp;
                 int k;
                 buf_init(&tmp);
                 utf8_put_cp(&tmp, u);
                 for (k = 0; k < tmp.len; k++)
-                    v = (v << 8) | (unsigned char)tmp.data[k];
+                    v = (v << 8) | (uint32_t)(unsigned char)tmp.data[k];
                 buf_free(&tmp);
             }
         }
-        value = (int64_t)(int)v;
+        value = (int64_t)(int32_t)v;
     } else {
         unsigned int u;
         if (n != 1)

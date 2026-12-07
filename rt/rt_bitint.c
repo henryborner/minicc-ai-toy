@@ -128,6 +128,60 @@ void __bi_from_i64(uint32_t *d, int bits, int uns, uint32_t lo,
     __bi_norm(d, bits, uns);
 }
 
+/* d = trunc(ieee754_double(hi:lo)) converted to `bits` bits (signed/unsigned).
+ * Pure integer bit-unpacking avoids x87 rounding-mode dependencies and handles
+ * magnitudes well beyond 2^64 (up to BI_MAXWIDTH). */
+void __bi_from_f64(uint32_t *d, int bits, int uns, uint32_t lo, uint32_t hi)
+{
+    int nw;
+    int sign;
+    int raw_exp;
+    int exp;
+    int sh;
+    uint64_t mant;
+
+    if (!d)
+        return;
+    nw = bi_nwords(bits);
+    bi_zero(d, nw);
+    sign = (int)((hi >> 31) & 1u);
+    raw_exp = (int)((hi >> 20) & 0x7FFu);
+    if (raw_exp == 0 || raw_exp == 0x7FF)
+        return;
+    exp = raw_exp - 1023;
+    if (exp < 0)
+        return;
+    mant = ((uint64_t)(hi & 0x000FFFFFu) << 32) | (uint64_t)lo | (1ULL << 52);
+    sh = exp - 52;
+    if (sh <= 0) {
+        uint64_t v = mant >> (-sh);
+        d[0] = (uint32_t)v;
+        if (nw > 1)
+            d[1] = (uint32_t)(v >> 32);
+    } else {
+        int wi = sh >> 5;
+        int bo = sh & 31;
+        uint32_t m0 = (uint32_t)mant;
+        uint32_t m1 = (uint32_t)(mant >> 32);
+        if (bo == 0) {
+            if (wi < nw)
+                d[wi] = m0;
+            if (wi + 1 < nw)
+                d[wi + 1] = m1;
+        } else {
+            if (wi < nw)
+                d[wi] = m0 << bo;
+            if (wi + 1 < nw)
+                d[wi + 1] = (m0 >> (32 - bo)) | (m1 << bo);
+            if (wi + 2 < nw)
+                d[wi + 2] = m1 >> (32 - bo);
+        }
+    }
+    if (sign)
+        bi_neg_words(d, nw);
+    __bi_norm(d, bits, uns);
+}
+
 /* d = s converted from (sbits, suns) to (dbits, duns). */
 void __bi_from_bi(uint32_t *d, int dbits, int duns, const uint32_t *s,
                   int sbits, int suns)

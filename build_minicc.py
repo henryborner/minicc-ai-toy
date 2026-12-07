@@ -237,7 +237,7 @@ PUBLIC_FUNCTIONS = [
     "__udivmoddi4", "__udivdi3", "__umoddi3", "__divdi3", "__moddi3",
     "__divmoddi4", "__ashldi3", "__ashrdi3", "__lshrdi3",
     # rt_bitint.c - ISO C23 `_BitInt(N)` multi-word helpers (M10c)
-    "__bi_norm", "__bi_from_i64", "__bi_from_bi",
+    "__bi_norm", "__bi_from_i64", "__bi_from_f64", "__bi_from_bi",
     "__bi_add", "__bi_sub", "__bi_neg", "__bi_mul", "__bi_divmod",
     "__bi_and", "__bi_or", "__bi_xor", "__bi_not",
     "__bi_shl", "__bi_shr", "__bi_cmp", "__bi_is_zero",

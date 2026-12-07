@@ -132,6 +132,76 @@ static void b_copy_words(CgGen *g, int nw)
 /* ------------------------------------------------------------------ */
 
 /* Convert a wide expression to a narrow scalar result in EAX/EDX. */
+static void bi_ecx_to_fp(CgGen *g, Type *src, Type *target)
+{
+    int nw = bi_words(src);
+    int i;
+
+    if (src->is_unsigned) {
+        emit8(g, 0x6A);
+        emit8(g, 0x00);                 /* push 0 (high dword) */
+        emit8(g, 0xFF);
+        emit8(g, 0xB1);
+        emit32(g, (unsigned int)((nw - 1) * 4)); /* push [ecx+disp] */
+        emit8(g, 0xDF);
+        emit8(g, 0x2C);
+        emit8(g, 0x24);                 /* fild qword [esp] */
+        b_add_esp(g, 8);
+    } else {
+        emit8(g, 0xFF);
+        emit8(g, 0xB1);
+        emit32(g, (unsigned int)((nw - 1) * 4)); /* push dword [ecx+disp] */
+        emit8(g, 0xDB);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                 /* fild dword [esp] (signed) */
+        b_add_esp(g, 4);
+    }
+    for (i = nw - 2; i >= 0; i--) {
+        emit8(g, 0x6A);
+        emit8(g, 0x20);                 /* push 32 */
+        emit8(g, 0xDB);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                 /* fild dword [esp] */
+        b_add_esp(g, 4);
+        emit8(g, 0xD9);
+        emit8(g, 0xC9);                 /* fxch st(1) */
+        emit8(g, 0xD9);
+        emit8(g, 0xFD);                 /* fscale (acc *= 2^32) */
+        emit8(g, 0xDD);
+        emit8(g, 0xD9);                 /* fstp st(1) */
+        emit8(g, 0x6A);
+        emit8(g, 0x00);                 /* push 0 (high dword) */
+        emit8(g, 0xFF);
+        emit8(g, 0xB1);
+        emit32(g, (unsigned int)(i * 4)); /* push [ecx+disp] */
+        emit8(g, 0xDF);
+        emit8(g, 0x2C);
+        emit8(g, 0x24);                 /* fild qword [esp] */
+        b_add_esp(g, 8);
+        emit8(g, 0xDE);
+        emit8(g, 0xC1);                 /* faddp st(1), st */
+    }
+    if (target->kind == TY_FLOAT) {
+        b_sub_esp(g, 8);
+        emit8(g, 0xD9);
+        emit8(g, 0x1C);
+        emit8(g, 0x24);                 /* fstp dword [esp] */
+        emit8(g, 0xD9);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                 /* fld dword [esp] */
+        b_add_esp(g, 8);
+    } else if (target->kind == TY_DOUBLE) {
+        b_sub_esp(g, 8);
+        emit8(g, 0xDD);
+        emit8(g, 0x1C);
+        emit8(g, 0x24);                 /* fstp qword [esp] */
+        emit8(g, 0xDD);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                 /* fld qword [esp] */
+        b_add_esp(g, 8);
+    }
+}
+
 void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
 {
     if (!target)
@@ -162,76 +232,7 @@ void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
     emit8(g, 0xC1);                     /* mov ecx, eax */
 
     if (cg_fp_type(target) && n->type->bitint_width > 64) {
-        /* Convert every 32-bit limb, most significant first, so no limb is
-         * dropped and the signedness of the source is honoured.  The top
-         * limb of a wide _BitInt is already sign-extended, so it loads with
-         * signed `fildl`; every other limb is zero-extended to 64 bits. */
-        int nw = bi_words(n->type);
-        int i;
-
-        if (n->type->is_unsigned) {
-            emit8(g, 0x6A);
-            emit8(g, 0x00);             /* push 0 (high dword) */
-            emit8(g, 0xFF);
-            emit8(g, 0xB1);
-            emit32(g, (unsigned int)((nw - 1) * 4)); /* push [ecx+disp] */
-            emit8(g, 0xDF);
-            emit8(g, 0x2C);
-            emit8(g, 0x24);             /* fild qword [esp] */
-            b_add_esp(g, 8);
-        } else {
-            emit8(g, 0xFF);
-            emit8(g, 0xB1);
-            emit32(g, (unsigned int)((nw - 1) * 4)); /* push dword [ecx+disp] */
-            emit8(g, 0xDB);
-            emit8(g, 0x04);
-            emit8(g, 0x24);             /* fild dword [esp] (signed) */
-            b_add_esp(g, 4);
-        }
-        for (i = nw - 2; i >= 0; i--) {
-            emit8(g, 0x6A);
-            emit8(g, 0x20);             /* push 32 */
-            emit8(g, 0xDB);
-            emit8(g, 0x04);
-            emit8(g, 0x24);             /* fild dword [esp] */
-            b_add_esp(g, 4);
-            emit8(g, 0xD9);
-            emit8(g, 0xC9);             /* fxch st(1) */
-            emit8(g, 0xD9);
-            emit8(g, 0xFD);             /* fscale (acc *= 2^32) */
-            emit8(g, 0xDD);
-            emit8(g, 0xD9);             /* fstp st(1) */
-            emit8(g, 0x6A);
-            emit8(g, 0x00);             /* push 0 (high dword) */
-            emit8(g, 0xFF);
-            emit8(g, 0xB1);
-            emit32(g, (unsigned int)(i * 4)); /* push [ecx+disp] */
-            emit8(g, 0xDF);
-            emit8(g, 0x2C);
-            emit8(g, 0x24);             /* fild qword [esp] */
-            b_add_esp(g, 8);
-            emit8(g, 0xDE);
-            emit8(g, 0xC1);             /* faddp st(1), st */
-        }
-        if (target->kind == TY_FLOAT) {
-            b_sub_esp(g, 8);
-            emit8(g, 0xD9);
-            emit8(g, 0x1C);
-            emit8(g, 0x24);             /* fstp dword [esp] */
-            emit8(g, 0xD9);
-            emit8(g, 0x04);
-            emit8(g, 0x24);             /* fld dword [esp] */
-            b_add_esp(g, 8);
-        } else if (target->kind == TY_DOUBLE) {
-            b_sub_esp(g, 8);
-            emit8(g, 0xDD);
-            emit8(g, 0x1C);
-            emit8(g, 0x24);             /* fstp qword [esp] */
-            emit8(g, 0xDD);
-            emit8(g, 0x04);
-            emit8(g, 0x24);             /* fld qword [esp] */
-            b_add_esp(g, 8);
-        }
+        bi_ecx_to_fp(g, n->type, target);
         return;
     }
 
@@ -298,9 +299,39 @@ void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
             emit8(g, 0x24);             /* mov eax, [esp] */
             return;
         }
+        if (n && n->type && (cg_fp_type(n->type) || cg_cx_type(n->type))) {
+            if (cg_cx_type(n->type)) {
+                cg_gen_expr(g, n);      /* address of {re, im} in EAX */
+                if (n->type->kind == TY_CFLOAT) {
+                    emit8(g, 0xD9);
+                    emit8(g, 0x00);     /* fld dword [eax] */
+                } else {
+                    emit8(g, 0xDD);
+                    emit8(g, 0x00);     /* fld qword [eax] */
+                }
+            } else {
+                cg_gen_expr(g, n);      /* float/double in ST(0) */
+            }
+            /* __bi_from_f64(d, bits, uns, lo, hi) */
+            b_sub_esp(g, 8);
+            emit8(g, 0xDD);
+            emit8(g, 0x1C);
+            emit8(g, 0x24);             /* fstp qword [esp] -> lo, hi */
+            b_push_imm(g, target->is_unsigned ? 1 : 0);
+            b_push_imm(g, target->bitint_width);
+            b_push_esp(g, 16);          /* d = saved destination ptr */
+            b_call_rt(g, "__bi_from_f64", n);
+            b_add_esp(g, 20);
+            emit8(g, 0x8B);
+            emit8(g, 0x04);
+            emit8(g, 0x24);             /* mov eax, [esp] */
+            return;
+        }
         /* Narrow source: materialize it in EDX:EAX first. */
         cg_i64_eval_any(g, n);
-        b_push_imm(g, n && n->type ? (n->type->is_unsigned ? 1 : 0) : 0);
+        b_push_imm(g, n && n->type && (n->type->is_unsigned ||
+                                       n->type->kind == TY_PTR ||
+                                       n->type->kind == TY_BOOL) ? 1 : 0);
         emit8(g, 0x52);                 /* push edx (high) */
         emit8(g, 0x50);                 /* push eax (low) */
         b_push_imm(g, target->is_unsigned ? 1 : 0);
@@ -565,6 +596,51 @@ static void bi_gen_assign(CgGen *g, Node *n)
             emit8(g, 0x00);             /* mov eax, [esp] (saved address) */
             b_add_esp(g, 8);            /* saved address + count */
         }
+        return;
+    }
+
+    if (n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
+        /* Wide _BitInt LHS with floating-point RHS: compute in the RHS float
+         * or double type and convert back via __bi_from_f64 (ISO C 6.5.16.2). */
+        int is_f32 = (n->rhs->type->kind == TY_FLOAT);
+        Type *ft = is_f32 ? g->cc->ty_float : g->cc->ty_double;
+        cg_gen_addr(g, n->lhs);         /* EAX = lhs address (once) */
+        bi_save_dst(g, n);
+        emit8(g, 0x89);
+        emit8(g, 0xC1);                 /* mov ecx, eax */
+        bi_ecx_to_fp(g, lt, ft);
+        b_sub_esp(g, 8);
+        if (is_f32) {
+            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
+        } else {
+            emit8(g, 0xDD); emit8(g, 0x1C); emit8(g, 0x24); /* fstp qword [esp] */
+        }
+        cg_gen_expr(g, n->rhs);
+        cg_fp_convert(g, ft, n->rhs->type);
+        emit8(g, is_f32 ? 0xD8 : 0xDC);
+        if (n->op == OP_ADD_ASSIGN)      emit8(g, 0x04); /* fadd [esp] */
+        else if (n->op == OP_SUB_ASSIGN) emit8(g, 0x2C); /* fsubr [esp] */
+        else if (n->op == OP_MUL_ASSIGN) emit8(g, 0x0C); /* fmul [esp] */
+        else                             emit8(g, 0x3C); /* fdivr [esp] */
+        emit8(g, 0x24);
+        if (is_f32) {
+            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
+            emit8(g, 0xD9); emit8(g, 0x04); emit8(g, 0x24); /* fld dword [esp] */
+        }
+        emit8(g, 0xDD);
+        emit8(g, 0x1C);
+        emit8(g, 0x24);                 /* fstp qword [esp] -> lo, hi */
+        b_push_imm(g, lt->is_unsigned ? 1 : 0);
+        b_push_imm(g, lt->bitint_width);
+        if (n->assign_off) {
+            bi_dst_ecx(g, n, 0);
+            b_push_ecx(g);
+        } else {
+            b_push_esp(g, 16);
+        }
+        b_call_rt(g, "__bi_from_f64", n);
+        b_add_esp(g, 20);
+        bi_dst_eax(g, n);
         return;
     }
 

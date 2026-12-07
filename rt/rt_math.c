@@ -778,8 +778,14 @@ double pow(double x, double y)
     if (rt_d_isnan(x) || rt_d_isnan(y))
         return rt_d_from_bits(RT_D_NAN);
 
-    if (x == -1.0 && rt_d_isinf(y))
-        return 1.0;
+    ax = fabs(x);
+    if (rt_d_isinf(y)) {
+        if (ax == 1.0)
+            return 1.0;
+        if (y > 0.0)
+            return ax > 1.0 ? rt_d_from_bits(RT_D_INF) : 0.0;
+        return ax < 1.0 ? rt_d_from_bits(RT_D_INF) : 0.0;
+    }
 
     if (rt_d_isinf(x)) {
         if (x < 0.0) {
@@ -792,7 +798,6 @@ double pow(double x, double y)
         return y > 0.0 ? rt_d_from_bits(RT_D_INF) : 0.0;
     }
 
-    ax = fabs(x);
     if (ax == 0.0) {
         int odd = rt_d_signbit(x) && (rt_int_class(y) == 2);
         if (y > 0.0)
@@ -879,6 +884,8 @@ float hypotf(float x, float y)
     return (float)hypot((double)x, (double)y);
 }
 
+double expm1(double x);
+
 double sinh(double x)
 {
     double ax = fabs(x);
@@ -889,6 +896,11 @@ double sinh(double x)
         return x;
     if (ax == 0.0)
         return x;
+    if (ax < 1.0) {
+        double t = expm1(ax);
+        r = 0.5 * (t + t / (t + 1.0));
+        return rt_d_signbit(x) ? -r : r;
+    }
     if (ax > 709.0) {
         r = exp(ax - 0.69314718055994530942);
         return rt_d_signbit(x) ? -r : r;
@@ -929,8 +941,15 @@ double tanh(double x)
 
     if (rt_d_isnan(x))
         return x;
+    if (ax == 0.0)
+        return x;
     if (ax > 20.0)                      /* saturates to +-1 */
         return rt_d_signbit(x) ? -1.0 : 1.0;
+    if (ax < 1.0) {
+        t = expm1(2.0 * ax);
+        r = t / (t + 2.0);
+        return rt_d_signbit(x) ? -r : r;
+    }
     t = exp(-2.0 * ax);
     r = (1.0 - t) / (1.0 + t);
     return rt_d_signbit(x) ? -r : r;
@@ -1053,15 +1072,15 @@ double expm1(double x)
         return x;
     if (x == 0.0)
         return x;
-    if (fabs(x) < 0.35) {
+    if (fabs(x) < 0.5) {
         double term = x;
         double sum = x;
         int n;
 
-        for (n = 2; n < 24; n++) {
+        for (n = 2; n < 28; n++) {
             term *= x / (double)n;
             sum += term;
-            if (fabs(term) < 1e-18)
+            if (fabs(term) <= fabs(sum) * 1e-17)
                 break;
         }
         return sum;

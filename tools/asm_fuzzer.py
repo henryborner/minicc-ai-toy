@@ -523,9 +523,13 @@ def generate_encoding_asm_program(rng: random.Random, dialect: str,
     """Emit a pure top-level asm function for objdump encoding differential."""
     chosen = [rng.choice(ENC_INSN_POOL) for _ in range(count)]
     lines = [".text", ".globl enc_probe", "enc_probe:"]
+    if dialect == "intel":
+        lines.insert(0, ".intel_syntax noprefix")
     for att_s, intel_s in chosen:
         lines.append(att_s if dialect == "att" else intel_s)
     lines.append("ret")
+    if dialect == "intel":
+        lines.append(".att_syntax prefix")
     body = "\\n\\t".join(lines)
     return f'__asm__("{body}\\n");\n'
 

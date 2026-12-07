@@ -2191,7 +2191,8 @@ static int asm_loop(AsmCtx *c, const char *m, AOp *o, int n)
 static int asm_calljmp(AsmCtx *c, const char *m, AOp *o, int n)
 {
     int is_call = strcmp(m, "call") == 0 || strcmp(m, "lcall") == 0;
-    int is_far = strcmp(m, "ljmp") == 0 || strcmp(m, "lcall") == 0;
+    int is_far = strcmp(m, "ljmp") == 0 || strcmp(m, "lcall") == 0 ||
+                 (n == 1 && o[0].kind == AOP_MEM && o[0].width == 6);
     int indirect, digit;
 
     if (is_far) {

@@ -530,14 +530,7 @@ static void at_cmpxchg32(CgGen *g, Node *obj, Node *expected, Node *desired,
     at_push_eax(g);                              /* object address */
     cg_gen_expr(g, expected);
     at_push_eax(g);                              /* expected pointer */
-    if (cg_fp_type(vt)) {
-        cg_gen_expr(g, desired);
-        cg_fp_convert(g, vt, desired ? desired->type : NULL);
-        at_st0_to_gp(g, vt);
-    } else {
-        cg_gen_expr(g, desired);
-        cg_convert_to(g, vt, desired->type);
-    }
+    at_eval_bits(g, desired, vt);
     at_mov_edx_eax(g);                           /* edx = desired */
     at_pop_eax(g);                               /* eax = expected ptr */
     at_mov_ecx_eax(g);
@@ -620,11 +613,24 @@ static void at_gp_to_st0(CgGen *g, Type *vt)
 static void at_eval_bits(CgGen *g, Node *val, Type *vt)
 {
     if (cg_fp_type(vt)) {
-        cg_gen_expr(g, val);
-        cg_fp_convert(g, vt, val ? val->type : NULL);
+        if (val && val->type && cc_bitint_wide(val->type)) {
+            cg_bi_to_scalar(g, val, vt);
+        } else if (val && val->type && cg_cx_type(val->type)) {
+            cg_cx_to_scalar(g, val, vt);
+        } else {
+            cg_gen_expr(g, val);
+            cg_fp_convert(g, vt, val ? val->type : NULL);
+        }
         at_st0_to_gp(g, vt);
+    } else if (val && val->type && cg_cx_type(val->type)) {
+        cg_cx_to_scalar(g, val, vt);
+    } else if (val && val->type && cc_bitint_wide(val->type)) {
+        cg_bi_to_scalar(g, val, vt);
+    } else if (vt && vt->size == 8) {
+        cg_i64_eval_to(g, val, vt);
     } else {
-        cg_i64_eval_any(g, val);
+        cg_gen_expr(g, val);
+        cg_convert_to(g, vt, val ? val->type : NULL);
     }
 }
 
@@ -671,14 +677,7 @@ void cg_gen_atomic_assign(CgGen *g, Node *n)
         } else {
             at_eval_addr(g, lhs, 0);
             at_push_eax(g);
-            if (cg_fp_type(vt)) {
-                cg_gen_expr(g, rhs);
-                cg_fp_convert(g, vt, rhs ? rhs->type : NULL);
-                at_st0_to_gp(g, vt);
-            } else {
-                cg_gen_expr(g, rhs);
-                cg_convert_to(g, vt, rhs ? rhs->type : NULL);
-            }
+            at_eval_bits(g, rhs, vt);
             at_pop_ecx(g);
             at_store32(g, vt);
             if (cg_fp_type(vt))
@@ -780,16 +779,11 @@ void cg_gen_atomic_expr(CgGen *g, Node *n)
         } else {
             at_eval_addr(g, obj, 1);
             at_push_eax(g);
+            at_eval_bits(g, n->rhs, vt);
+            at_pop_ecx(g);
             if (cg_fp_type(vt)) {
-                cg_gen_expr(g, n->rhs);
-                cg_fp_convert(g, vt, n->rhs ? n->rhs->type : NULL);
-                at_st0_to_gp(g, vt);
-                at_pop_ecx(g);
                 emit8(g, 0x89); emit8(g, 0x01);              /* mov [ecx], eax */
             } else {
-                cg_gen_expr(g, n->rhs);
-                cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
-                at_pop_ecx(g);
                 cg_store_ecx(g, vt);
             }
         }
@@ -817,14 +811,7 @@ void cg_gen_atomic_expr(CgGen *g, Node *n)
         } else {
             at_eval_addr(g, obj, 1);
             at_push_eax(g);
-            if (cg_fp_type(vt)) {
-                cg_gen_expr(g, n->rhs);
-                cg_fp_convert(g, vt, n->rhs ? n->rhs->type : NULL);
-                at_st0_to_gp(g, vt);
-            } else {
-                cg_gen_expr(g, n->rhs);
-                cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
-            }
+            at_eval_bits(g, n->rhs, vt);
             at_pop_ecx(g);
             at_store32(g, vt);
         }
@@ -838,14 +825,7 @@ void cg_gen_atomic_expr(CgGen *g, Node *n)
         } else {
             at_eval_addr(g, obj, 1);
             at_push_eax(g);
-            if (cg_fp_type(vt)) {
-                cg_gen_expr(g, n->rhs);
-                cg_fp_convert(g, vt, n->rhs ? n->rhs->type : NULL);
-                at_st0_to_gp(g, vt);
-            } else {
-                cg_gen_expr(g, n->rhs);
-                cg_convert_to(g, vt, n->rhs ? n->rhs->type : NULL);
-            }
+            at_eval_bits(g, n->rhs, vt);
             at_pop_ecx(g);
             at_exchange32(g, vt);
             if (cg_fp_type(vt))

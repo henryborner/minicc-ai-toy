@@ -4093,6 +4093,8 @@ static Node *make_assign_raw(Parser *p, Op op, Node *lhs, Node *rhs, Token *tok)
                     op == OP_SHL_ASSIGN || op == OP_SHR_ASSIGN) &&
                    (cc_is_float(lt) || cc_is_float(rt))) {
             perrf(p, tok, "compound assignment requires integer operands, not floating-point");
+        } else if (op != OP_SHL_ASSIGN && op != OP_SHR_ASSIGN) {
+            n->cast_ty = usual_arith(p->cc, lt, rt);
         }
     }
     return n;
@@ -5161,8 +5163,13 @@ static Type *atomic_value_type(Parser *p, Type *t)
 
     if (!t)
         return p->cc->ty_int;
+    if (!t->is_atomic && !t->is_const)
+        return t;
     v = (Type *)cc_alloc(p->cc, (int)sizeof(Type));
     *v = *t;
+    if (!v->qual_owner && (t->kind == TY_STRUCT || t->kind == TY_UNION ||
+                           t->kind == TY_ENUM))
+        v->qual_owner = t;
     v->is_atomic = 0;
     v->is_const = 0;
     return v;
@@ -5959,18 +5966,10 @@ static Node *parse_unary(Parser *p)
     Token *t = cur(p);
     if (at(p, TK_INC) || at(p, TK_DEC)) {
         Op op = at(p, TK_INC) ? OP_PRE_INC : OP_PRE_DEC;
-        Node *n;
+        Node *operand;
         advance(p);
-        {
-            Node *operand = parse_unary(p);
-            if (!is_modifiable(operand))
-                perrf(p, t, "prefix ++/-- requires a modifiable lvalue");
-            n = new_node(p, ND_UN, t);
-            n->op = op;
-            n->lhs = operand;
-            n->type = operand->type;
-        }
-        return n;
+        operand = parse_unary(p);
+        return make_unary(p, op, operand, t);
     }
 
     if (at(p, TK_AMP) || at(p, TK_STAR) || at(p, TK_PLUS) ||

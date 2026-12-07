@@ -744,9 +744,13 @@ void cg_fp_gen_assign(CgGen *g, Node *n)
         cg_fp_load_eax(g, lt);          /* old value -> ST(0) */
         fp_sub_esp(g, 8);
         fp_fstp_qword_esp(g, 0);        /* force double intermediate */
-        cg_gen_expr(g, n->rhs);
-        if (!cg_fp_type(rt))
-            fp_int_to_fp(g, rt);
+        if (rt && cc_bitint_wide(rt)) {
+            cg_bi_to_scalar(g, n->rhs, g->cc->ty_double);
+        } else {
+            cg_gen_expr(g, n->rhs);
+            if (!cg_fp_type(rt))
+                fp_int_to_fp(g, rt);
+        }
         switch (bop) {
         case OP_ADD: fp_fadd_qword_esp(g, 0); break;
         case OP_SUB: fp_fsubr_qword_esp(g, 0); break;
@@ -1175,12 +1179,15 @@ static void cx_real_on_st(CgGen *g, Node *n, Type *target)
     Type *from = n ? n->type : NULL;
     int elem = cx_elem_size(target);
 
-    if (n)
-        cg_gen_expr(g, n);
-    else {
+    if (!n) {
         fp_fldz(g);
         return;
     }
+    if (from && cc_bitint_wide(from)) {
+        cg_bi_to_scalar(g, n, elem == 4 ? g->cc->ty_float : g->cc->ty_double);
+        return;
+    }
+    cg_gen_expr(g, n);
     if (!cg_fp_type(from))
         fp_int_to_fp(g, from);
     if (elem == 4)

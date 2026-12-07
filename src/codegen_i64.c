@@ -566,15 +566,61 @@ static void i64_gen_bf_assign(CgGen *g, Node *n)
         return;
     }
 
-    cg_gen_addr(g, n->lhs);
-    emit8(g, 0x50);                 /* push eax (address) */
-    i64_mov_eax_esp(g, 0);
-    cg_bf_read_unit(g, m);          /* old value in EDX:EAX */
-    i64_push_edx_eax(g);            /* lhs on stack */
-    cg_i64_eval_any(g, n->rhs);     /* rhs in EDX:EAX */
-    i64_binop_stack(g, i64_base_op(n->op), n->type, n);
-    emit8(g, 0x59);                 /* pop ecx (address) */
-    cg_bf_store_unit(g, m);
+    if (n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
+        Op bop = i64_base_op(n->op);
+        int is_f32 = (n->rhs->type->kind == TY_FLOAT);
+        Type *ft = is_f32 ? g->cc->ty_float : g->cc->ty_double;
+        cg_gen_addr(g, n->lhs);
+        emit8(g, 0x50);                 /* push eax (address) */
+        i64_mov_eax_esp(g, 0);
+        cg_bf_read_unit(g, m);          /* old value in EDX:EAX */
+        cg_fp_convert(g, ft, m->type);
+        emit8(g, 0x83); emit8(g, 0xEC); emit8(g, 0x08); /* sub esp, 8 */
+        if (is_f32) {
+            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
+        } else {
+            emit8(g, 0xDD); emit8(g, 0x1C); emit8(g, 0x24); /* fstp qword [esp] */
+        }
+        cg_gen_expr(g, n->rhs);
+        cg_fp_convert(g, ft, n->rhs->type);
+        emit8(g, is_f32 ? 0xD8 : 0xDC);
+        if (bop == OP_ADD)      emit8(g, 0x04);         /* fadd [esp] */
+        else if (bop == OP_SUB) emit8(g, 0x2C);         /* fsubr [esp] */
+        else if (bop == OP_MUL) emit8(g, 0x0C);         /* fmul [esp] */
+        else                    emit8(g, 0x3C);         /* fdivr [esp] */
+        emit8(g, 0x24);
+        if (is_f32) {
+            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
+            emit8(g, 0xD9); emit8(g, 0x04); emit8(g, 0x24); /* fld dword [esp] */
+        }
+        i64_add_esp(g, 8);
+        cg_fp_convert(g, m->type, ft);
+        emit8(g, 0x59);                 /* pop ecx (address) */
+        cg_bf_store_unit(g, m);
+        return;
+    }
+
+    {
+        Op bop = i64_base_op(n->op);
+        Type *op_ty = (bop != OP_SHL && bop != OP_SHR && n->cast_ty &&
+                       cg_i64_type(n->cast_ty))
+                          ? n->cast_ty
+                          : n->type;
+        cg_gen_addr(g, n->lhs);
+        emit8(g, 0x50);                 /* push eax (address) */
+        i64_mov_eax_esp(g, 0);
+        cg_bf_read_unit(g, m);          /* old value in EDX:EAX */
+        if (op_ty && op_ty->kind == TY_BITINT)
+            cg_bitint_norm(g, op_ty);
+        i64_push_edx_eax(g);            /* lhs on stack */
+        if (bop == OP_SHL || bop == OP_SHR)
+            cg_i64_eval_any(g, n->rhs);
+        else
+            cg_i64_eval_to(g, n->rhs, op_ty);
+        i64_binop_stack(g, bop, op_ty, n);
+        emit8(g, 0x59);                 /* pop ecx (address) */
+        cg_bf_store_unit(g, m);
+    }
 }
 
 static void i64_gen_assign(CgGen *g, Node *n)
@@ -601,16 +647,63 @@ static void i64_gen_assign(CgGen *g, Node *n)
         return;
     }
 
-    cg_gen_addr(g, n->lhs);
-    emit8(g, 0x50);                 /* push eax (address) */
-    i64_mov_ecx_eax(g);
-    i64_load_ecx(g);                /* old value in EDX:EAX */
-    i64_push_edx_eax(g);            /* lhs on stack */
-    cg_i64_eval_to(g, n->rhs, n->type); /* rhs in EDX:EAX */
-    i64_binop_stack(g, i64_base_op(n->op), n->type, n);
-    emit8(g, 0x59);                 /* pop ecx (address) */
-    cg_bitint_norm(g, n->type);
-    i64_store_ecx(g);
+    if (n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
+        Op bop = i64_base_op(n->op);
+        int is_f32 = (n->rhs->type->kind == TY_FLOAT);
+        Type *ft = is_f32 ? g->cc->ty_float : g->cc->ty_double;
+        cg_gen_addr(g, n->lhs);
+        emit8(g, 0x50);                 /* push eax (address) */
+        i64_mov_ecx_eax(g);
+        i64_load_ecx(g);                /* old value in EDX:EAX */
+        cg_fp_convert(g, ft, n->type);
+        emit8(g, 0x83); emit8(g, 0xEC); emit8(g, 0x08); /* sub esp, 8 */
+        if (is_f32) {
+            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
+        } else {
+            emit8(g, 0xDD); emit8(g, 0x1C); emit8(g, 0x24); /* fstp qword [esp] */
+        }
+        cg_gen_expr(g, n->rhs);
+        cg_fp_convert(g, ft, n->rhs->type);
+        emit8(g, is_f32 ? 0xD8 : 0xDC);
+        if (bop == OP_ADD)      emit8(g, 0x04);         /* fadd [esp] */
+        else if (bop == OP_SUB) emit8(g, 0x2C);         /* fsubr [esp] */
+        else if (bop == OP_MUL) emit8(g, 0x0C);         /* fmul [esp] */
+        else                    emit8(g, 0x3C);         /* fdivr [esp] */
+        emit8(g, 0x24);
+        if (is_f32) {
+            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
+            emit8(g, 0xD9); emit8(g, 0x04); emit8(g, 0x24); /* fld dword [esp] */
+        }
+        i64_add_esp(g, 8);
+        cg_fp_convert(g, n->type, ft);
+        emit8(g, 0x59);                 /* pop ecx (address) */
+        cg_bitint_norm(g, n->type);
+        i64_store_ecx(g);
+        return;
+    }
+
+    {
+        Op bop = i64_base_op(n->op);
+        Type *op_ty = (bop != OP_SHL && bop != OP_SHR && n->cast_ty &&
+                       cg_i64_type(n->cast_ty))
+                          ? n->cast_ty
+                          : n->type;
+        cg_gen_addr(g, n->lhs);
+        emit8(g, 0x50);                 /* push eax (address) */
+        i64_mov_ecx_eax(g);
+        i64_load_ecx(g);                /* old value in EDX:EAX */
+        if (op_ty && op_ty->kind == TY_BITINT)
+            cg_bitint_norm(g, op_ty);
+        i64_push_edx_eax(g);            /* lhs on stack */
+        if (bop == OP_SHL || bop == OP_SHR)
+            cg_i64_eval_any(g, n->rhs);
+        else
+            cg_i64_eval_to(g, n->rhs, op_ty); /* rhs in EDX:EAX */
+        i64_binop_stack(g, bop, op_ty, n);
+        emit8(g, 0x59);                 /* pop ecx (address) */
+        cg_bitint_norm(g, n->type);
+        i64_store_ecx(g);
+    }
 }
 
 static void i64_gen_incdec(CgGen *g, Node *n)

@@ -291,8 +291,8 @@ STD_TYPES = [
     Ty("int", "unsigned short", 16, True),
     Ty("int", "int", 32, False),
     Ty("int", "unsigned int", 32, True),
-    Ty("int", "long", 32, False),
-    Ty("int", "unsigned long", 32, True),
+    Ty("int", "int32_t", 32, False),
+    Ty("int", "uint32_t", 32, True),
     Ty("int", "long long", 64, False),
     Ty("int", "unsigned long long", 64, True),
     Ty("float", "float", 32, False),
@@ -1051,8 +1051,23 @@ class RandomProgramBuilder:
                 lines.append("    %s = %s;" % (lhs, _convert_expr(rhs, rty, lty)))
             return
 
+        # Whenever a pre-clamping assignment precedes `lhs op= rhs`, cache a
+        # pointer to `lhs` if `lhs` has a side-effecting index (`mc_side_idx`)
+        # so both statements operate on the EXACT SAME array element (no UB!).
+        has_side = "mc_side_idx" in lhs
+
+        def _with_clamped_lhs(pre_assign: str, op_stmt: str) -> None:
+            if has_side:
+                lp = self.fresh("lp")
+                lines.append("    { %s *%s = &(%s); %s; %s; }" % (
+                    lty.spelling, lp, lhs,
+                    pre_assign.replace("__LHS__", "(*%s)" % lp),
+                    op_stmt.replace("__LHS__", "(*%s)" % lp)))
+            else:
+                lines.append("    %s;" % pre_assign.replace("__LHS__", lhs))
+                lines.append("    %s;" % op_stmt.replace("__LHS__", lhs))
+
         if op in ("<<=", ">>="):
-            has_side = "mc_side_idx" in lhs
             if lty.is_signed_int and op == "<<=" and has_side:
                 op = ">>="
             sh = self.r.randint(0, max(0, lty.width - 1))
@@ -1074,17 +1089,23 @@ class RandomProgramBuilder:
             if lty.is_wide_bitint:
                 rhs = _lit_for_type(self.r, lty, small=True, nonzero=True)
                 if lty.is_signed_int:
-                    lines.append("    %s = %s;" % (lhs, _lit_for_type(self.r, lty, small=True)))
-                lines.append("    %s %s (%s);" % (lhs, op, rhs))
+                    _with_clamped_lhs(
+                        "__LHS__ = %s" % _lit_for_type(self.r, lty, small=True),
+                        "__LHS__ %s (%s)" % (op, rhs))
+                else:
+                    lines.append("    %s %s (%s);" % (lhs, op, rhs))
             else:
-                if lty.is_signed_int:
-                    lines.append("    %s = %s;" % (lhs, _lit_for_type(self.r, lty, small=True)))
                 # Pick ANY integer RHS type (32-bit unsigned, 64-bit signed, 64-bit unsigned, narrow, etc.)
                 rty = self.pick_scalar(int_only=True, exclude_wide=True)
                 if rty.kind == "bool":
                     rty = STD_TYPES[6]
                 rhs = _lit_for_type(self.r, rty, small=True, nonzero=True)
-                lines.append("    %s %s (%s);" % (lhs, op, rhs))
+                if lty.is_signed_int:
+                    _with_clamped_lhs(
+                        "__LHS__ = %s" % _lit_for_type(self.r, lty, small=True),
+                        "__LHS__ %s (%s)" % (op, rhs))
+                else:
+                    lines.append("    %s %s (%s);" % (lhs, op, rhs))
             return
 
         if op in ("&=", "|=", "^="):
@@ -1100,7 +1121,7 @@ class RandomProgramBuilder:
             rty = self.r.pick((STD_TYPES[11], STD_TYPES[12], STD_TYPES[13], STD_TYPES[14]))
             # Keep LHS bounded so (lhs op rhs) fits cleanly in lty without UB
             if lty.unsigned:
-                lines.append("    %s = (%s)(10 + (sd & 15u));" % (lhs, lty.spelling))
+                pre = "__LHS__ = (%s)(10 + (sd & 15u))" % lty.spelling
                 rhs = _lit_for_type(self.r, rty, small=True, nonzero=True)
                 if op == "-=":
                     # Ensure non-negative result when converting back to unsigned!
@@ -1114,7 +1135,7 @@ class RandomProgramBuilder:
                     else:
                         rhs = "1.5" if rty.kind == "double" else "1.5f"
             else:
-                lines.append("    %s = (%s)((int)(sd & 15u) - 4);" % (lhs, lty.spelling))
+                pre = "__LHS__ = (%s)((int)(sd & 15u) - 4)" % lty.spelling
                 if rty.is_complex:
                     rhs = "CMPLX(%.2f, %.2f)" % (self.r.pick((-2.5, -1.5, 1.5, 2.5)),
                                                  self.r.pick((-3.0, 2.0, 4.0)))
@@ -1123,16 +1144,19 @@ class RandomProgramBuilder:
                 else:
                     rhs = "%.2f%s" % (self.r.pick((-2.5, -1.5, 1.5, 2.5)),
                                       "f" if rty.kind == "float" else "")
-            lines.append("    %s %s (%s);" % (lhs, op, rhs))
+            _with_clamped_lhs(pre, "__LHS__ %s (%s)" % (op, rhs))
             return
 
-        if lty.is_signed_int:
-            lines.append("    %s = %s;" % (lhs, _lit_for_type(self.r, lty, small=True)))
         rty = lty if lty.is_wide_bitint else self.pick_scalar(int_only=True, exclude_wide=True)
         if rty.kind == "bool":
             rty = STD_TYPES[5]
         rhs = _lit_for_type(self.r, rty, small=True)
-        lines.append("    %s %s (%s);" % (lhs, op, rhs))
+        if lty.is_signed_int:
+            _with_clamped_lhs(
+                "__LHS__ = %s" % _lit_for_type(self.r, lty, small=True),
+                "__LHS__ %s (%s)" % (op, rhs))
+        else:
+            lines.append("    %s %s (%s);" % (lhs, op, rhs))
 
     # --------------------------------------------------- function generator
     def build_function(self, idx: int) -> str:
