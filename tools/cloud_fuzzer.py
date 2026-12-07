@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import os
 import pathlib
 import random
@@ -1077,47 +1078,55 @@ class CloudFuzzer:
 
     def _run_libfuzzer_phase(self, deadline):
         """Run native LLVM libFuzzer + ASan + UBSan against build/minicc_fuzz."""
-        rem = max(5, int(deadline - time.time()))
         corpus = self.corpus_dir or pathlib.Path(
             tempfile.mkdtemp(prefix="minicc-corpus-"))
         own_corpus = self.corpus_dir is None
         art_dir = pathlib.Path(tempfile.mkdtemp(prefix="minicc-fuzzart-"))
+        n_jobs = max(1, min(self.args.workers, os.cpu_count() or 1))
+        seen_art_hashes = set()
         try:
             self._seed_corpus(corpus)
-            # Run in bounded slices so if a crash occurs we archive it AND keep
-            # fuzzing until the phase deadline!
+            # Run in bounded multi-core fork slices with -ignore_crashes=1 so
+            # a reproducible crash is archived once without terminating or
+            # stalling coverage exploration across all CPU cores.
             while time.time() < deadline - 3:
-                slice_sec = max(5, min(90, int(deadline - time.time())))
+                slice_sec = max(5, min(120, int(deadline - time.time())))
+                t0 = time.time()
                 cmd = [
                     str(self.fuzz_bin),
                     str(corpus),
+                    "-fork=" + str(n_jobs),
+                    "-ignore_crashes=1",
+                    "-ignore_timeouts=1",
+                    "-ignore_ooms=1",
                     "-artifact_prefix=" + str(art_dir) + "/",
                     "-max_total_time=" + str(slice_sec),
                     "-timeout=5",
-                    "-rss_limit_mb=1024",
+                    "-rss_limit_mb=512",
                     "-max_len=16384",
                     "-print_final_stats=1",
                 ]
                 try:
-                    res = run_quiet(cmd, timeout=slice_sec + 45,
+                    res = run_quiet(cmd, timeout=slice_sec + 60,
                                     extra_env=SAN_ENV_OVERRIDES)
                 except subprocess.TimeoutExpired:
                     break
                 out = res.stdout + res.stderr
                 m_exec = re.search(r"stat::number_of_executed_units:\s*(\d+)", out)
-                m_cov = re.search(r"cov:\s*(\d+)", out)
-                # Use the last cov: reported in stderr
+                fork_execs = re.findall(r"#(\d+):\s+cov:\s*(\d+)", out)
                 covs = re.findall(r"\bcov:\s*(\d+)", out)
+                exec_delta = 0
+                if m_exec:
+                    exec_delta = int(m_exec.group(1))
+                elif fork_execs:
+                    exec_delta = int(fork_execs[-1][0])
                 with self.lock:
-                    if m_exec:
-                        self.stats["fuzz"]["tested"] += int(m_exec.group(1))
-                        self.stats["fuzz"]["pass"] += int(m_exec.group(1))
+                    if exec_delta:
+                        self.stats["fuzz"]["tested"] += exec_delta
+                        self.stats["fuzz"]["pass"] += exec_delta
                     if covs:
                         self.stats["fuzz"]["cov"] = max(
                             self.stats["fuzz"]["cov"], int(covs[-1]))
-                    elif m_cov:
-                        self.stats["fuzz"]["cov"] = max(
-                            self.stats["fuzz"]["cov"], int(m_cov.group(1)))
                     self.stats["fuzz"]["corpus"] = sum(
                         1 for _ in corpus.iterdir())
 
@@ -1126,27 +1135,33 @@ class CloudFuzzer:
                     if not art.is_file():
                         continue
                     raw = art.read_bytes()
-                    kind = "libfuzzer-crash"
-                    if art.name.startswith("timeout-"):
-                        kind = "libfuzzer-timeout"
-                    elif art.name.startswith("oom-"):
-                        kind = "libfuzzer-oom"
-                    seed = abs(hash(art.name)) % (2 ** 31)
-                    log_txt = (
-                        "family: coverage-guided libFuzzer (ASan+UBSan)\n"
-                        "artifact: %s (%d bytes, flags=0x%02x)\n"
-                        "reproduce:\n"
-                        "  %s %s\n\n%s"
-                        % (art.name, len(raw), raw[0] if raw else 0,
-                           self.fuzz_bin, art.name, tail(out, 4000))
-                    )
-                    self.save_bug("fuzz", seed, kind, "libfuzzer", raw,
-                                  log_txt, ext=".bin")
+                    digest = hashlib.sha256(raw).hexdigest()
+                    if digest not in seen_art_hashes:
+                        seen_art_hashes.add(digest)
+                        kind = "libfuzzer-crash"
+                        if art.name.startswith("timeout-"):
+                            kind = "libfuzzer-timeout"
+                        elif art.name.startswith("oom-"):
+                            kind = "libfuzzer-oom"
+                        seed = int(digest[:8], 16) & 0x7FFFFFFF
+                        log_txt = (
+                            "family: coverage-guided libFuzzer (ASan+UBSan, fork=%d)\n"
+                            "artifact: %s (%d bytes, flags=0x%02x, sha256=%s)\n"
+                            "reproduce:\n"
+                            "  %s %s\n\n%s"
+                            % (n_jobs, art.name, len(raw), raw[0] if raw else 0,
+                               digest[:16], self.fuzz_bin, art.name,
+                               tail(out, 4000))
+                        )
+                        self.save_bug("fuzz", seed, kind, "libfuzzer", raw,
+                                      log_txt, ext=".bin")
                     try:
                         art.unlink()
                     except OSError:
                         pass
                 self.progress(0)
+                if time.time() - t0 < 2.0 and exec_delta == 0:
+                    time.sleep(1.0)
         finally:
             shutil.rmtree(art_dir, ignore_errors=True)
             if own_corpus:

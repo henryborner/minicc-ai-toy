@@ -11,7 +11,7 @@ on:
       mode:
         description: Which fuzzer to run
         type: choice
-        options: ['all', 'both', 'csmith', 'csmith-c23', 'c23', 'asm']
+        options: ['all', 'both', 'csmith', 'csmith-c23', 'c23', 'asm', 'fuzz', 'rt']
         default: 'all'
       minimize:
         description: Shrink saved reproducers with cvise
@@ -56,8 +56,11 @@ jobs:
         if: github.event_name == 'schedule' || inputs.minimize
         run: sudo apt-get install -y -qq cvise
 
-      - name: Build host compiler
-        run: python3 build_minicc.py --host
+      - name: Build host compiler, sanitizer, and libFuzzer targets
+        run: |
+          python3 build_minicc.py --host
+          python3 build_minicc.py --host-san
+          python3 build_minicc.py --fuzz-target
 
       - name: Show effective run configuration
         run: |
@@ -74,6 +77,8 @@ jobs:
           set -euo pipefail
           ARGS=(
             --minicc build/minicc_host
+            --minicc-san build/minicc_host_san
+            --fuzz-bin build/minicc_fuzz
             --bug-dir bugs
             --mode "$FUZZ_MODE"
             --duration-min "$DURATION_MIN"

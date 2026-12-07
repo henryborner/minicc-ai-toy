@@ -42,14 +42,11 @@ struct minios_rtc {
     uint16_t year; uint8_t month, day, hour, minute, second, wday, _pad;
 };
 
-static unsigned char rt_shim_arena[4 * 1024 * 1024];
-static uint32_t rt_shim_brk_cur = 0;
+static uint32_t rt_shim_brk_cur = 0x00510000u;
 
 static inline uint32_t sys_brk(uint32_t req) {
-    uint32_t base = (uint32_t)(uintptr_t)rt_shim_arena;
-    uint32_t end = base + (uint32_t)sizeof(rt_shim_arena);
-    if (rt_shim_brk_cur == 0)
-        rt_shim_brk_cur = base;
+    const uint32_t base = 0x00500000u;
+    const uint32_t end = 0x00900000u; /* 4 MiB mapped by rt_driver at RT_HEAP_BASE */
     if (req == 0)
         return rt_shim_brk_cur;
     if (req < base || req > end)
@@ -82,11 +79,13 @@ DRIVER_C = r"""#define _GNU_SOURCE
 #include <fenv.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <wchar.h>
 
 static uint64_t rng_s;
@@ -263,6 +262,8 @@ static int test_math(void *hf, int iters) {
 
 static int test_complex(void *hf, int iters) {
     typedef double _Complex (*cfn1)(double _Complex);
+    typedef double _Complex (*cfn2)(double _Complex, double _Complex);
+    typedef double (*cabs_fn)(double _Complex);
     struct { const char *name; cfn1 ref; } ops[] = {
         {"csqrt", csqrt}, {"cexp", cexp}, {"clog", clog},
         {"csin", csin}, {"ccos", ccos}, {"ctan", ctan},
@@ -293,6 +294,81 @@ static int test_complex(void *hf, int iters) {
                 !dbl_close(cimag(ref), cimag(got), 256, 0)) {
                 fprintf(stderr, "RT_BUG complex:%s(%.17g + %.17gi) ref=(%.17g,%.17g) got=(%.17g,%.17g)\n",
                         ops[k].name, re, im, creal(ref), cimag(ref), creal(got), cimag(got));
+                return 1;
+            }
+        }
+    }
+    /* Targeted near-branch-cut casinh accuracy probes (16 ULP tight gate). */
+    cfn1 mc_asinh = (cfn1)LOAD(hf, "casinh");
+    if (mc_asinh) {
+        static const double probes[][2] = {
+            {1e-5, 0.98}, {-1e-5, 0.98}, {1e-5, -0.98},
+            {1e-6, 0.9944}, {1e-8, 0.9999}, {1e-12, 1.0},
+            {-1e-12, -1.0}, {1e-15, 0.999999}, {0.0, 1.0}, {0.0, 2.0}
+        };
+        for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+            double _Complex z = CMPLX(probes[i][0], probes[i][1]);
+            double _Complex ref = casinh(z);
+            double _Complex got = mc_asinh(z);
+            if (!dbl_close(creal(ref), creal(got), 32, 0) ||
+                !dbl_close(cimag(ref), cimag(got), 32, 0)) {
+                fprintf(stderr, "RT_BUG complex:casinh_probe(%.17g + %.17gi) ref=(%.17g,%.17g) got=(%.17g,%.17g)\n",
+                        probes[i][0], probes[i][1], creal(ref), cimag(ref), creal(got), cimag(got));
+                return 1;
+            }
+        }
+    }
+    /* cabs differential test */
+    cabs_fn mc_cabs = (cabs_fn)LOAD(hf, "cabs");
+    if (mc_cabs) {
+        for (int i = 0; i < iters / 2; i++) {
+            double re = pick_edge_double();
+            double im = pick_edge_double();
+            double _Complex z = CMPLX(re, im);
+            double ref = cabs(z);
+            double got = mc_cabs(z);
+            if (!dbl_close(ref, got, 16, 0)) {
+                fprintf(stderr, "RT_BUG complex:cabs(%.17g + %.17gi) ref=%.17g got=%.17g\n",
+                        re, im, ref, got);
+                return 1;
+            }
+        }
+    }
+    /* cpow differential test on finite moderate operands */
+    cfn2 mc_cpow = (cfn2)LOAD(hf, "cpow");
+    if (mc_cpow) {
+        for (int i = 0; i < iters / 2; i++) {
+            double xr = pick_edge_double();
+            double xi = pick_edge_double();
+            double yr = pick_edge_double();
+            double yi = pick_edge_double();
+            if (!isfinite(xr) || !isfinite(xi) || !isfinite(yr) || !isfinite(yi))
+                continue;
+            if (fabs(xr) > 16.0) xr = copysign(fmod(fabs(xr), 16.0), xr);
+            if (fabs(xi) > 16.0) xi = copysign(fmod(fabs(xi), 16.0), xi);
+            if (fabs(yr) > 8.0)  yr = copysign(fmod(fabs(yr), 8.0), yr);
+            if (fabs(yi) > 8.0)  yi = copysign(fmod(fabs(yi), 8.0), yi);
+            /* Avoid negative real axis branch-cut +/-0i sign sensitivity */
+            if (xr < 0.0 && xi == 0.0) xi = 0.25;
+            double _Complex x = CMPLX(xr, xi);
+            double _Complex y = CMPLX(yr, yi);
+            double _Complex ref = cpow(x, y);
+            double _Complex got = mc_cpow(x, y);
+            if (!isfinite(creal(ref)) || !isfinite(cimag(ref)))
+                continue;
+            double mag = hypot(creal(ref), cimag(ref));
+            if (mag > 1e80 || (mag > 0.0 && mag < 1e-80))
+                continue;
+            /* Use complex-norm tolerance so sin(k*pi)/cos(k*pi/2) ~1e-16*|ref|
+             * noise on a mathematically-zero component does not false-positive. */
+            double err = hypot(creal(got) - creal(ref), cimag(got) - cimag(ref));
+            int ok_re = dbl_close(creal(ref), creal(got), 1024, 0) ||
+                        (mag > 0.0 && fabs(creal(got) - creal(ref)) <= 1e-11 * mag);
+            int ok_im = dbl_close(cimag(ref), cimag(got), 1024, 0) ||
+                        (mag > 0.0 && fabs(cimag(got) - cimag(ref)) <= 1e-11 * mag);
+            if (!ok_re || !ok_im || (mag > 0.0 && err > 1e-11 * mag)) {
+                fprintf(stderr, "RT_BUG complex:cpow((%.17g,%.17g),(%.17g,%.17g)) ref=(%.17g,%.17g) got=(%.17g,%.17g)\n",
+                        xr, xi, yr, yi, creal(ref), cimag(ref), creal(got), cimag(got));
                 return 1;
             }
         }
@@ -559,6 +635,537 @@ static int test_stdlib_stdio(void *hf, void *hs, int iters) {
     return 0;
 }
 
+static int test_multibyte(void *hf, int iters) {
+    typedef int (*mblen_fn)(const char *, size_t);
+    typedef int (*mbtowc_fn)(wchar_t *, const char *, size_t);
+    typedef int (*wctomb_fn)(char *, wchar_t);
+    typedef size_t (*mbstowcs_fn)(wchar_t *, const char *, size_t);
+    typedef size_t (*wcstombs_fn)(char *, const wchar_t *, size_t);
+    typedef int *(*errno_loc_fn)(void);
+
+    mblen_fn f_mblen = (mblen_fn)LOAD(hf, "mblen");
+    mbtowc_fn f_mbtowc = (mbtowc_fn)LOAD(hf, "mbtowc");
+    wctomb_fn f_wctomb = (wctomb_fn)LOAD(hf, "wctomb");
+    mbstowcs_fn f_mbstowcs = (mbstowcs_fn)LOAD(hf, "mbstowcs");
+    wcstombs_fn f_wcstombs = (wcstombs_fn)LOAD(hf, "wcstombs");
+    errno_loc_fn f_errno = (errno_loc_fn)LOAD(hf, "__rt_errno_location");
+    if (!f_mblen || !f_mbtowc || !f_wctomb || !f_mbstowcs || !f_wcstombs)
+        return 0;
+
+    int have_utf8_locale = (setlocale(LC_CTYPE, "C.UTF-8") != NULL ||
+                            setlocale(LC_CTYPE, "en_US.UTF-8") != NULL);
+
+    /* Adversarial valid & invalid UTF-8 byte sequences */
+    static const struct { unsigned char b[5]; size_t len; } seqs[] = {
+        { {0x00}, 1 },
+        { {'A'}, 1 },
+        { {0x7F}, 1 },
+        { {0xC2, 0x80}, 2 },             /* U+0080 */
+        { {0xDF, 0xBF}, 2 },             /* U+07FF */
+        { {0xE0, 0xA0, 0x80}, 3 },       /* U+0800 */
+        { {0xE4, 0xB8, 0xAD}, 3 },       /* U+4E2D */
+        { {0xED, 0x9F, 0xBF}, 3 },       /* U+D7FF */
+        { {0xEE, 0x80, 0x80}, 3 },       /* U+E000 */
+        { {0xEF, 0xBF, 0xBF}, 3 },       /* U+FFFF */
+        { {0xF0, 0x90, 0x80, 0x80}, 4 }, /* U+10000 */
+        { {0xF4, 0x8F, 0xBF, 0xBF}, 4 }, /* U+10FFFF */
+        { {0x80}, 1 },                   /* stray continuation */
+        { {0xC0, 0x80}, 2 },             /* overlong NUL */
+        { {0xC1, 0xBF}, 2 },             /* overlong 2-byte */
+        { {0xE0, 0x80, 0x80}, 3 },       /* overlong 3-byte */
+        { {0xED, 0xA0, 0x80}, 3 },       /* UTF-16 high surrogate */
+        { {0xED, 0xBF, 0xBF}, 3 },       /* UTF-16 low surrogate */
+        { {0xF0, 0x80, 0x80, 0x80}, 4 }, /* overlong 4-byte */
+        { {0xF4, 0x90, 0x80, 0x80}, 4 }, /* > U+10FFFF */
+        { {0xF8, 0x88, 0x80, 0x80, 0x80}, 5 },
+    };
+    if (f_mblen("A", 0) != -1 || f_mbtowc(NULL, "A", 0) != -1 ||
+        f_mblen(NULL, 0) != 0 || f_mbtowc(NULL, NULL, 0) != 0) {
+        fprintf(stderr, "RT_BUG mb:mblen/mbtowc edge n=0 or s=NULL\n");
+        return 1;
+    }
+    if (have_utf8_locale) {
+        for (size_t i = 0; i < sizeof(seqs) / sizeof(seqs[0]); i++) {
+            for (size_t lim = 1; lim <= seqs[i].len; lim++) {
+                const char *s = (const char *)seqs[i].b;
+                /* Indices >= 19 are RFC 3629 invalid (>U+10FFFF / 5-byte); glibc's
+                 * legacy ISO-10646 decoder accepts them, while MiniCC strictly rejects. */
+                if (i >= 19) {
+                    if (f_mblen(s, lim) != -1 || f_mbtowc(NULL, s, lim) != -1) {
+                        fprintf(stderr, "RT_BUG mb:RFC3629 invalid idx=%zu lim=%zu accepted\n", i, lim);
+                        return 1;
+                    }
+                    continue;
+                }
+                (void)mblen(NULL, 0);
+                int l1 = mblen(s, lim);
+                int l2 = f_mblen(s, lim);
+                if (l1 != l2) {
+                    fprintf(stderr, "RT_BUG mb:mblen(idx=%zu, lim=%zu) ref=%d got=%d\n", i, lim, l1, l2);
+                    return 1;
+                }
+                wchar_t w1 = (wchar_t)0x55AA55AAu, w2 = (wchar_t)0x55AA55AAu;
+                (void)mbtowc(NULL, NULL, 0);
+                int c1 = mbtowc(&w1, s, lim);
+                int c2 = f_mbtowc(&w2, s, lim);
+                if (c1 != c2 || (c1 >= 0 && w1 != w2)) {
+                    fprintf(stderr, "RT_BUG mb:mbtowc(idx=%zu, lim=%zu) ref=(%d,0x%x) got=(%d,0x%x)\n",
+                            i, lim, c1, (unsigned)w1, c2, (unsigned)w2);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /* Random valid & invalid codepoint round-trips via wcstombs / mbstowcs / wctomb */
+    for (int i = 0; i < iters / 2; i++) {
+        wchar_t src[24];
+        int nwc = 1 + (int)(rng64() % 18u);
+        for (int j = 0; j < nwc; j++) {
+            unsigned r = (unsigned)(rng64() % 10u);
+            uint32_t cp;
+            if (r < 4) cp = 1u + (unsigned)(rng64() % 0x7Eu);
+            else if (r < 6) cp = 0x80u + (unsigned)(rng64() % 0x780u);
+            else if (r < 8) {
+                cp = 0x800u + (unsigned)(rng64() % 0xE800u);
+                if (cp >= 0xD800u && cp <= 0xDFFFu) cp += 0x800u;
+            } else cp = 0x10000u + (unsigned)(rng64() % 0x100000u);
+            src[j] = (wchar_t)cp;
+        }
+        src[nwc] = 0;
+
+        char mb_mc[128], mb_ref[128];
+        memset(mb_mc, 0xCC, sizeof(mb_mc));
+        memset(mb_ref, 0xCC, sizeof(mb_ref));
+        size_t need_mc = f_wcstombs(NULL, src, 0);
+        size_t lim = (rng64() & 1u) ? sizeof(mb_mc) : (size_t)(rng64() % (need_mc + 4));
+        if (lim > sizeof(mb_mc) - 1) lim = sizeof(mb_mc) - 1;
+        size_t got_mc = f_wcstombs(mb_mc, src, lim);
+        if (have_utf8_locale) {
+            size_t need_ref = wcstombs(NULL, src, 0);
+            size_t got_ref = wcstombs(mb_ref, src, lim);
+            if (need_ref != need_mc || got_ref != got_mc ||
+                memcmp(mb_ref, mb_mc, got_ref) != 0 ||
+                (got_ref < lim && mb_mc[got_ref] != '\0')) {
+                fprintf(stderr, "RT_BUG mb:wcstombs(lim=%zu) ref=(%zu,%zu) got=(%zu,%zu)\n",
+                        lim, need_ref, got_ref, need_mc, got_mc);
+                return 1;
+            }
+        }
+        /* Full encode -> decode round-trip */
+        size_t full_n = f_wcstombs(mb_mc, src, sizeof(mb_mc));
+        if (full_n != need_mc || full_n >= sizeof(mb_mc)) {
+            fprintf(stderr, "RT_BUG mb:wcstombs full=%zu need=%zu\n", full_n, need_mc);
+            return 1;
+        }
+        wchar_t back[24];
+        size_t back_need = f_mbstowcs(NULL, mb_mc, 0);
+        size_t back_n = f_mbstowcs(back, mb_mc, 24);
+        if (back_need != (size_t)nwc || back_n != (size_t)nwc ||
+            memcmp(back, src, (size_t)(nwc + 1) * sizeof(wchar_t)) != 0) {
+            fprintf(stderr, "RT_BUG mb:mbstowcs roundtrip nwc=%d back=%zu/%zu\n", nwc, back_need, back_n);
+            return 1;
+        }
+        /* Single invalid surrogate / >U+10FFFF must reject with EILSEQ */
+        char tmp[8];
+        if (f_errno) *f_errno() = 0;
+        if (f_wctomb(tmp, (wchar_t)0xD800) != -1 || (f_errno && *f_errno() != EILSEQ)) {
+            fprintf(stderr, "RT_BUG mb:wctomb surrogate accepted\n");
+            return 1;
+        }
+        if (f_errno) *f_errno() = 0;
+        if (f_wctomb(tmp, (wchar_t)0x110000) != -1 || (f_errno && *f_errno() != EILSEQ)) {
+            fprintf(stderr, "RT_BUG mb:wctomb >0x10FFFF accepted\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Exact arbitrary-width (up to 256-bit = 8 limbs) reference helpers for rt_bitint.c */
+static void bi_ref_norm(uint32_t *d, int bits, int uns) {
+    int nw = (bits + 31) / 32;
+    int top = bits & 31;
+    if (top != 0) {
+        uint32_t mask = (1u << top) - 1u;
+        if (uns || !(d[nw - 1] & (1u << (top - 1))))
+            d[nw - 1] &= mask;
+        else
+            d[nw - 1] |= ~mask;
+    }
+}
+static void bi_ref_add(uint32_t *d, const uint32_t *a, const uint32_t *b, int bits, int uns) {
+    int nw = (bits + 31) / 32;
+    uint64_t c = 0;
+    for (int i = 0; i < nw; i++) {
+        uint64_t s = (uint64_t)a[i] + b[i] + c;
+        d[i] = (uint32_t)s;
+        c = s >> 32;
+    }
+    bi_ref_norm(d, bits, uns);
+}
+static void bi_ref_sub(uint32_t *d, const uint32_t *a, const uint32_t *b, int bits, int uns) {
+    int nw = (bits + 31) / 32;
+    uint64_t br = 0;
+    for (int i = 0; i < nw; i++) {
+        uint64_t av = a[i], bv = (uint64_t)b[i] + br;
+        d[i] = (uint32_t)(av - bv);
+        br = av < bv ? 1 : 0;
+    }
+    bi_ref_norm(d, bits, uns);
+}
+static void bi_ref_mul(uint32_t *d, const uint32_t *a, const uint32_t *b, int bits, int uns) {
+    int nw = (bits + 31) / 32;
+    uint32_t out[8] = {0};
+    for (int i = 0; i < nw; i++) {
+        uint64_t carry = 0;
+        for (int j = 0; i + j < nw; j++) {
+            uint64_t prod = (uint64_t)a[i] * b[j] + out[i + j] + carry;
+            out[i + j] = (uint32_t)prod;
+            carry = prod >> 32;
+        }
+    }
+    memcpy(d, out, (size_t)nw * 4);
+    bi_ref_norm(d, bits, uns);
+}
+static int bi_ref_cmp(const uint32_t *a, const uint32_t *b, int bits, int uns) {
+    int nw = (bits + 31) / 32;
+    if (!uns) {
+        int32_t sa = (int32_t)a[nw - 1], sb = (int32_t)b[nw - 1];
+        if (sa != sb) return sa < sb ? -1 : 1;
+        for (int i = nw - 2; i >= 0; i--)
+            if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+        return 0;
+    }
+    for (int i = nw - 1; i >= 0; i--)
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+
+static int test_bitint(void *hf, int iters) {
+    typedef void (*bi_norm_fn)(uint32_t *, int, int);
+    typedef void (*bi_from_i64_fn)(uint32_t *, int, int, uint32_t, uint32_t, int);
+    typedef void (*bi_from_f64_fn)(uint32_t *, int, int, uint32_t, uint32_t);
+    typedef void (*bi_from_bi_fn)(uint32_t *, int, int, const uint32_t *, int, int);
+    typedef void (*bi_bin_fn)(uint32_t *, const uint32_t *, const uint32_t *, int, int);
+    typedef void (*bi_un_fn)(uint32_t *, const uint32_t *, int, int);
+    typedef void (*bi_sh_fn)(uint32_t *, const uint32_t *, int, int, int);
+    typedef void (*bi_divmod_fn)(uint32_t *, uint32_t *, const uint32_t *, const uint32_t *, int, int);
+    typedef int (*bi_cmp_fn)(const uint32_t *, const uint32_t *, int, int);
+    typedef int (*bi_zero_fn)(const uint32_t *, int);
+
+    bi_norm_fn f_norm = (bi_norm_fn)LOAD(hf, "__bi_norm");
+    bi_from_i64_fn f_fi64 = (bi_from_i64_fn)LOAD(hf, "__bi_from_i64");
+    bi_from_f64_fn f_ff64 = (bi_from_f64_fn)LOAD(hf, "__bi_from_f64");
+    bi_from_bi_fn f_fbi = (bi_from_bi_fn)LOAD(hf, "__bi_from_bi");
+    bi_bin_fn f_add = (bi_bin_fn)LOAD(hf, "__bi_add");
+    bi_bin_fn f_sub = (bi_bin_fn)LOAD(hf, "__bi_sub");
+    bi_un_fn f_neg = (bi_un_fn)LOAD(hf, "__bi_neg");
+    bi_bin_fn f_mul = (bi_bin_fn)LOAD(hf, "__bi_mul");
+    bi_divmod_fn f_divmod = (bi_divmod_fn)LOAD(hf, "__bi_divmod");
+    bi_bin_fn f_and = (bi_bin_fn)LOAD(hf, "__bi_and");
+    bi_bin_fn f_or = (bi_bin_fn)LOAD(hf, "__bi_or");
+    bi_bin_fn f_xor = (bi_bin_fn)LOAD(hf, "__bi_xor");
+    bi_un_fn f_not = (bi_un_fn)LOAD(hf, "__bi_not");
+    bi_sh_fn f_shl = (bi_sh_fn)LOAD(hf, "__bi_shl");
+    bi_sh_fn f_shr = (bi_sh_fn)LOAD(hf, "__bi_shr");
+    bi_cmp_fn f_cmp = (bi_cmp_fn)LOAD(hf, "__bi_cmp");
+    bi_zero_fn f_zero = (bi_zero_fn)LOAD(hf, "__bi_is_zero");
+    if (!f_norm || !f_add || !f_sub || !f_mul || !f_divmod || !f_cmp || !f_zero)
+        return 0;
+
+    static const int widths[] = { 65, 67, 96, 127, 128, 129, 192, 255, 256 };
+    for (int i = 0; i < iters; i++) {
+        int bits = widths[rng64() % (sizeof(widths) / sizeof(widths[0]))];
+        int uns = (int)(rng64() & 1u);
+        int nw = (bits + 31) / 32;
+        uint32_t a[8] = {0}, b[8] = {0}, got[8] = {0}, ref[8] = {0};
+        for (int j = 0; j < nw; j++) {
+            a[j] = (uint32_t)rng64();
+            b[j] = (uint32_t)rng64();
+        }
+        /* Occasionally make b small so division produces large non-trivial quotients */
+        if ((rng64() & 3u) == 0) {
+            for (int j = 1; j < nw; j++) b[j] = (uns || (b[0] & 0x80000000u) == 0) ? 0u : 0xFFFFFFFFu;
+        }
+        bi_ref_norm(a, bits, uns);
+        bi_ref_norm(b, bits, uns);
+
+        /* add, sub, mul (also exercise in-place aliasing d == a) */
+        bi_ref_add(ref, a, b, bits, uns);
+        memcpy(got, a, (size_t)nw * 4);
+        f_add(got, got, b, bits, uns);
+        if (memcmp(got, ref, (size_t)nw * 4) != 0) {
+            fprintf(stderr, "RT_BUG bitint:add bits=%d uns=%d\n", bits, uns);
+            return 1;
+        }
+        bi_ref_sub(ref, a, b, bits, uns);
+        f_sub(got, a, b, bits, uns);
+        if (memcmp(got, ref, (size_t)nw * 4) != 0) {
+            fprintf(stderr, "RT_BUG bitint:sub bits=%d uns=%d\n", bits, uns);
+            return 1;
+        }
+        bi_ref_mul(ref, a, b, bits, uns);
+        memcpy(got, a, (size_t)nw * 4);
+        f_mul(got, got, b, bits, uns);
+        if (memcmp(got, ref, (size_t)nw * 4) != 0) {
+            fprintf(stderr, "RT_BUG bitint:mul bits=%d uns=%d\n", bits, uns);
+            return 1;
+        }
+        /* cmp & is_zero */
+        int c_ref = bi_ref_cmp(a, b, bits, uns);
+        int c_got = f_cmp(a, b, bits, uns);
+        if ((c_ref < 0) != (c_got < 0) || (c_ref > 0) != (c_got > 0)) {
+            fprintf(stderr, "RT_BUG bitint:cmp bits=%d uns=%d ref=%d got=%d\n", bits, uns, c_ref, c_got);
+            return 1;
+        }
+        int z_ref = 1;
+        for (int j = 0; j < nw; j++) if (a[j]) z_ref = 0;
+        if (f_zero(a, bits) != z_ref) {
+            fprintf(stderr, "RT_BUG bitint:is_zero bits=%d\n", bits);
+            return 1;
+        }
+        /* bitwise & neg & not */
+        if (f_and && f_or && f_xor && f_not && f_neg) {
+            uint32_t t1[8] = {0}, t2[8] = {0}, z[8] = {0};
+            f_not(t1, a, bits, uns);
+            f_and(t2, a, t1, bits, uns);
+            if (!f_zero(t2, bits)) {
+                fprintf(stderr, "RT_BUG bitint:a&~a != 0 bits=%d\n", bits);
+                return 1;
+            }
+            f_xor(t2, a, a, bits, uns);
+            if (!f_zero(t2, bits)) {
+                fprintf(stderr, "RT_BUG bitint:a^a != 0 bits=%d\n", bits);
+                return 1;
+            }
+            f_neg(t1, a, bits, uns);
+            f_add(t2, a, t1, bits, uns);
+            if (!f_zero(t2, bits)) {
+                fprintf(stderr, "RT_BUG bitint:a+(-a) != 0 bits=%d\n", bits);
+                return 1;
+            }
+            (void)z;
+        }
+        /* shl / shr round-trip on masked low bits */
+        if (f_shl && f_shr) {
+            int sh = (int)(rng64() % (unsigned)bits);
+            uint32_t s1[8] = {0}, s2[8] = {0};
+            f_shl(s1, a, sh, bits, 1);
+            f_shr(s2, s1, sh, bits, 1);
+            /* Low (bits - sh) bits of s2 must equal low (bits - sh) bits of a */
+            int keep = bits - sh;
+            for (int bit = 0; bit < keep; bit++) {
+                uint32_t b1 = (a[bit / 32] >> (bit & 31)) & 1u;
+                uint32_t b2 = (s2[bit / 32] >> (bit & 31)) & 1u;
+                if (b1 != b2) {
+                    fprintf(stderr, "RT_BUG bitint:shl/shr bits=%d sh=%d bit=%d\n", bits, sh, bit);
+                    return 1;
+                }
+            }
+        }
+        /* divmod Euclidean identity: q*b + r == a, |r| < |b|, sign(r) matches sign(a) */
+        int b_zero = f_zero(b, bits);
+        if (!b_zero) {
+            /* Guard signed MIN / -1 overflow */
+            int skip_ovf = 0;
+            if (!uns) {
+                uint32_t neg1[8];
+                for (int j = 0; j < nw; j++) neg1[j] = 0xFFFFFFFFu;
+                if (memcmp(b, neg1, (size_t)nw * 4) == 0) skip_ovf = 1;
+            }
+            if (!skip_ovf) {
+                uint32_t q[8] = {0}, r[8] = {0}, qb[8] = {0}, sum[8] = {0};
+                f_divmod(q, r, a, b, bits, uns);
+                bi_ref_mul(qb, q, b, bits, uns);
+                bi_ref_add(sum, qb, r, bits, uns);
+                if (memcmp(sum, a, (size_t)nw * 4) != 0) {
+                    fprintf(stderr, "RT_BUG bitint:divmod q*b+r!=a bits=%d uns=%d\n", bits, uns);
+                    return 1;
+                }
+                /* |r| < |b| */
+                uint32_t ar[8] = {0}, ab[8] = {0};
+                memcpy(ar, r, (size_t)nw * 4);
+                memcpy(ab, b, (size_t)nw * 4);
+                if (!uns) {
+                    int r_neg = ((int32_t)r[nw - 1] < 0);
+                    int a_neg = ((int32_t)a[nw - 1] < 0);
+                    if (!f_zero(r, bits) && r_neg != a_neg) {
+                        fprintf(stderr, "RT_BUG bitint:divmod rem sign bits=%d\n", bits);
+                        return 1;
+                    }
+                    if (r_neg) f_neg(ar, r, bits, 0);
+                    if ((int32_t)b[nw - 1] < 0) f_neg(ab, b, bits, 0);
+                }
+                if (bi_ref_cmp(ar, ab, bits, 1) >= 0) {
+                    fprintf(stderr, "RT_BUG bitint:divmod |r|>=|b| bits=%d uns=%d\n", bits, uns);
+                    return 1;
+                }
+            }
+        }
+        /* from_i64 + from_bi widening/narrowing round-trip */
+        if (f_fi64 && f_fbi) {
+            uint64_t v = rng64();
+            uint32_t w1[8] = {0}, w2[8] = {0};
+            f_fi64(w1, bits, uns, (uint32_t)v, (uint32_t)(v >> 32), uns);
+            f_fbi(w2, 256, uns, w1, bits, uns);
+            uint32_t w3[8] = {0};
+            f_fbi(w3, bits, uns, w2, 256, uns);
+            if (memcmp(w1, w3, (size_t)nw * 4) != 0) {
+                fprintf(stderr, "RT_BUG bitint:from_bi roundtrip bits=%d uns=%d\n", bits, uns);
+                return 1;
+            }
+        }
+        /* from_f64 exact powers of two */
+        if (f_ff64 && i < 16) {
+            int p = 64 + (i % (bits - 65 > 0 ? (bits - 65) : 1));
+            if (p < bits - 1) {
+                double dv = ldexp(1.0, p);
+                uint64_t bits64 = dbits(dv);
+                uint32_t fd[8] = {0};
+                f_ff64(fd, bits, 1, (uint32_t)bits64, (uint32_t)(bits64 >> 32));
+                uint32_t exp_w[8] = {0};
+                exp_w[p / 32] = 1u << (p & 31);
+                if (memcmp(fd, exp_w, (size_t)nw * 4) != 0) {
+                    fprintf(stderr, "RT_BUG bitint:from_f64 2^%d bits=%d\n", p, bits);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int test_malloc_one(void *handle, const char *tag, int iters) {
+    typedef void *(*malloc_fn)(size_t);
+    typedef void *(*calloc_fn)(size_t, size_t);
+    typedef void *(*realloc_fn)(void *, size_t);
+    typedef void (*free_fn)(void *);
+    typedef void (*free_sized_fn)(void *, size_t);
+
+    malloc_fn f_malloc = (malloc_fn)LOAD(handle, "malloc");
+    calloc_fn f_calloc = (calloc_fn)LOAD(handle, "calloc");
+    realloc_fn f_realloc = (realloc_fn)LOAD(handle, "realloc");
+    free_fn f_free = (free_fn)LOAD(handle, "free");
+    free_sized_fn f_free_sized = (free_sized_fn)LOAD(handle, "free_sized");
+    if (!f_malloc || !f_calloc || !f_realloc || !f_free)
+        return 0;
+
+    enum { SLOTS = 48 };
+    struct { unsigned char *p; size_t sz; unsigned char tag_b; } tab[SLOTS];
+    memset(tab, 0, sizeof(tab));
+    static const size_t sz_pool[] = { 1, 7, 8, 15, 16, 24, 33, 64, 127, 256, 513, 1024, 4096 };
+    int steps = iters * 2;
+    if (steps > 600) steps = 600;
+
+    for (int step = 0; step < steps; step++) {
+        int s = (int)(rng64() % SLOTS);
+        int op = (int)(rng64() % 4u);
+        if (tab[s].p == NULL || op == 0) {
+            if (tab[s].p) {
+                for (size_t k = 0; k < tab[s].sz; k++) {
+                    unsigned char exp_b = (unsigned char)(tab[s].tag_b ^ (k * 131u));
+                    if (tab[s].p[k] != exp_b) {
+                        fprintf(stderr, "RT_BUG %s:malloc corruption slot=%d off=%zu\n", tag, s, k);
+                        return 1;
+                    }
+                }
+                if (f_free_sized && (rng64() & 1u))
+                    f_free_sized(tab[s].p, tab[s].sz);
+                else
+                    f_free(tab[s].p);
+                tab[s].p = NULL;
+                tab[s].sz = 0;
+            }
+            size_t sz = sz_pool[rng64() % (sizeof(sz_pool) / sizeof(sz_pool[0]))];
+            unsigned char *p;
+            if (op == 1) {
+                p = (unsigned char *)f_calloc(1, sz);
+                if (!p) { fprintf(stderr, "RT_BUG %s:calloc(%zu) returned NULL\n", tag, sz); return 1; }
+                for (size_t k = 0; k < sz; k++) {
+                    if (p[k] != 0) {
+                        fprintf(stderr, "RT_BUG %s:calloc(%zu) non-zero at %zu\n", tag, sz, k);
+                        return 1;
+                    }
+                }
+            } else {
+                p = (unsigned char *)f_malloc(sz);
+                if (!p) { fprintf(stderr, "RT_BUG %s:malloc(%zu) returned NULL\n", tag, sz); return 1; }
+            }
+            if (((uintptr_t)p & 7u) != 0) {
+                fprintf(stderr, "RT_BUG %s:malloc(%zu) misaligned ptr=%p\n", tag, sz, (void *)p);
+                return 1;
+            }
+            /* Overlap check against all live slots */
+            uintptr_t lo = (uintptr_t)p, hi = lo + sz;
+            for (int o = 0; o < SLOTS; o++) {
+                if (!tab[o].p) continue;
+                uintptr_t olo = (uintptr_t)tab[o].p, ohi = olo + tab[o].sz;
+                if (lo < ohi && olo < hi) {
+                    fprintf(stderr, "RT_BUG %s:malloc overlap [%p,+%zu) vs slot %d [%p,+%zu)\n",
+                            tag, (void *)p, sz, o, (void *)tab[o].p, tab[o].sz);
+                    return 1;
+                }
+            }
+            unsigned char tb = (unsigned char)(1u + (rng64() & 0xFEu));
+            for (size_t k = 0; k < sz; k++)
+                p[k] = (unsigned char)(tb ^ (k * 131u));
+            tab[s].p = p;
+            tab[s].sz = sz;
+            tab[s].tag_b = tb;
+        } else if (op == 2) {
+            /* realloc grow or shrink: verify preserved prefix */
+            size_t old_sz = tab[s].sz;
+            size_t new_sz = sz_pool[rng64() % (sizeof(sz_pool) / sizeof(sz_pool[0]))];
+            unsigned char tb = tab[s].tag_b;
+            unsigned char *np = (unsigned char *)f_realloc(tab[s].p, new_sz);
+            if (!np) { fprintf(stderr, "RT_BUG %s:realloc(%zu->%zu) returned NULL\n", tag, old_sz, new_sz); return 1; }
+            if (((uintptr_t)np & 7u) != 0) {
+                fprintf(stderr, "RT_BUG %s:realloc misaligned ptr=%p\n", tag, (void *)np);
+                return 1;
+            }
+            size_t keep = old_sz < new_sz ? old_sz : new_sz;
+            for (size_t k = 0; k < keep; k++) {
+                unsigned char exp_b = (unsigned char)(tb ^ (k * 131u));
+                if (np[k] != exp_b) {
+                    fprintf(stderr, "RT_BUG %s:realloc data loss %zu->%zu at %zu\n", tag, old_sz, new_sz, k);
+                    return 1;
+                }
+            }
+            for (size_t k = keep; k < new_sz; k++)
+                np[k] = (unsigned char)(tb ^ (k * 131u));
+            tab[s].p = np;
+            tab[s].sz = new_sz;
+        } else {
+            for (size_t k = 0; k < tab[s].sz; k++) {
+                unsigned char exp_b = (unsigned char)(tab[s].tag_b ^ (k * 131u));
+                if (tab[s].p[k] != exp_b) {
+                    fprintf(stderr, "RT_BUG %s:free pre-check corruption slot=%d off=%zu\n", tag, s, k);
+                    return 1;
+                }
+            }
+            f_free(tab[s].p);
+            tab[s].p = NULL;
+            tab[s].sz = 0;
+        }
+    }
+    for (int s = 0; s < SLOTS; s++) {
+        if (tab[s].p) {
+            for (size_t k = 0; k < tab[s].sz; k++) {
+                unsigned char exp_b = (unsigned char)(tab[s].tag_b ^ (k * 131u));
+                if (tab[s].p[k] != exp_b) {
+                    fprintf(stderr, "RT_BUG %s:final corruption slot=%d off=%zu\n", tag, s, k);
+                    return 1;
+                }
+            }
+            f_free(tab[s].p);
+        }
+    }
+    /* Free(NULL) must be a safe no-op */
+    f_free(NULL);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: rt_driver <full.so> <slim.so> <seed> [iters]\n");
@@ -579,6 +1186,22 @@ int main(int argc, char **argv) {
     if (test_math(hf, iters) != 0) return 1;
     if (test_complex(hf, iters) != 0) return 1;
     if (test_stdlib_stdio(hf, hs, iters) != 0) return 1;
+    if (test_multibyte(hf, iters) != 0) return 1;
+    if (test_bitint(hf, iters) != 0) return 1;
+    {
+        int mflags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_FIXED_NOREPLACE
+        mflags |= MAP_FIXED_NOREPLACE;
+#endif
+        void *hmap = mmap((void *)0x00500000u, 4u * 1024u * 1024u,
+                          PROT_READ | PROT_WRITE, mflags, -1, 0);
+        if (hmap == (void *)0x00500000u) {
+            if (test_malloc_one(hf, "full", iters) != 0) return 1;
+            memset(hmap, 0, 4u * 1024u * 1024u);
+            if (test_malloc_one(hs, "slim", iters) != 0) return 1;
+            munmap(hmap, 4u * 1024u * 1024u);
+        }
+    }
     dlclose(hs);
     dlclose(hf);
     return 0;

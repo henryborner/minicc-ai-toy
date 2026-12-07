@@ -391,31 +391,22 @@ void impl_casinh(double ar, double ai, double *out)
         out[1] = -out[1];
         return;
     }
-    /* z*z overflows to Inf for |z| above ~1.3e154; the asymptotic
-     * casinh(z) = clog(2*z) = clog(z) + ln(2) stays finite. */
-    if (ar > 1e150 || ai > 1e150 || ai < -1e150) {
+    /* For |z| > 1e20, 1/z^2 < 1e-40 << eps, so casinh(z) = clog(2*z) is
+     * exact to double precision and avoids overflow in z*z below. */
+    if (ar > 1e20 || ai > 1e20 || ai < -1e20) {
         cx_log(ar, ai, &out[0], &out[1]);
         out[0] += M_LN2;
         return;
     }
-    /* Near the branch points (0, +/-i) and inside (-i, i), clog(z + csqrt(z*z+1))
-     * suffers catastrophic cancellation when ar is tiny. */
-    if (ar <= 1e-5 && fabs(ai) < 0.99) {
-        out[0] = ar / sqrt(1.0 - ai * ai);
-        out[1] = asin(ai);
-        return;
-    }
-    if (ar <= 1e-8 && fabs(ai) == 1.0) {
-        double s = sqrt(ar);
-        out[0] = s + s * ar / 12.0;
-        out[1] = copysign(1.57079632679489661923 - s, ai);
-        return;
-    }
-    /* clog(z + csqrt(z*z + 1)) */
-    zr = ar * ar - ai * ai + 1.0;
+    /* Compute w = csqrt(z*z + 1) using (1 - ai)*(1 + ai) to avoid cancellation
+     * near +/-i.  For ar >= 0, sr >= 0 and ai*si >= 0, so |z + w|^2 - 1 =
+     * 2*(ar*(ar + sr) + si*(ai + si)) is a sum of non-negative terms and
+     * 0.5*log1p(...) retains full accuracy all the way down to ar -> 0+. */
+    zr = (1.0 - ai) * (1.0 + ai) + ar * ar;
     zi = 2.0 * ar * ai;
     cx_sqrt(zr, zi, &sr, &si);
-    cx_log(ar + sr, ai + si, &out[0], &out[1]);
+    out[0] = 0.5 * log1p(2.0 * (ar * (ar + sr) + si * (ai + si)));
+    out[1] = atan2(ai + si, ar + sr);
 }
 
 void impl_cacosh(double ar, double ai, double *out)
