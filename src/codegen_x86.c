@@ -2086,13 +2086,9 @@ static void cg_gen_assign(CgGen *g, Node *n)
     }
 }
 
-/* Phase 2-B slice: scalar /= and %= with a 64-bit common type.  This covers
- * long long LHS, _BitInt(33..64), and the original narrow-LHS + wide/64-bit
- * RHS truncation bug. */
-static void cg_gen_i64_divmod_ref(CgGen *g, Node *n)
+static void cg_gen_i64_divmod_lv(CgGen *g, Node *n, CgLvRef *ref)
 {
-    CgLvRef ref;
-    Type *lt = n->lhs->type;
+    Type *lt = ref->lv.type;
     Type *ct = n->cast_ty;
     Op bop = compound_base_op(n->op);
     const char *fn;
@@ -2102,8 +2098,7 @@ static void cg_gen_i64_divmod_ref(CgGen *g, Node *n)
     else
         fn = (bop == OP_DIV) ? "__divdi3" : "__moddi3";
 
-    cg_lv_ref_init(g, &ref, n);
-    cg_lv_load_int(g, &ref, ct);    /* old LHS in EDX:EAX */
+    cg_lv_load_int(g, ref, ct);     /* old LHS in EDX:EAX */
     emit8(g, 0x52);                 /* push old hi */
     emit_push_eax(g);               /* push old lo */
     cg_i64_eval_to(g, n->rhs, ct);  /* RHS in EDX:EAX */
@@ -2128,28 +2123,56 @@ static void cg_gen_i64_divmod_ref(CgGen *g, Node *n)
     cg_convert_to(g, lt, ct);
     if (lt->kind == TY_BITINT)
         cg_bitint_norm(g, lt);
-    cg_lv_store_int(g, &ref, lt);
+    cg_lv_store_int(g, ref, lt);
 }
 
-/* Phase 2-B slice: 32-bit scalar /= and %= through the lvalue abstraction.
- * Wider/bit-field/FP/complex cases stay on the legacy paths until their
- * cores are migrated. */
-static void cg_gen_scalar_divmod_ref(CgGen *g, Node *n)
+static void cg_gen_i64_divmod_ref(CgGen *g, Node *n)
 {
     CgLvRef ref;
-    Type *lt = n->lhs->type;
+
+    cg_lv_ref_init(g, &ref, n);
+    cg_gen_i64_divmod_lv(g, n, &ref);
+}
+
+static void cg_gen_i32_divmod_lv(CgGen *g, Node *n, CgLvRef *ref)
+{
+    Type *lt = ref->lv.type;
     Type *ct = n->cast_ty;
     Op bop = compound_base_op(n->op);
 
-    cg_lv_ref_init(g, &ref, n);
-    cg_lv_load_int(g, &ref, ct);        /* old value in EAX */
+    cg_lv_load_int(g, ref, ct);         /* old value in EAX */
     emit_push_eax(g);
     cg_gen_expr(g, n->rhs);
     cg_convert_to(g, ct, n->rhs->type);
     emit_pop_ecx(g);                    /* old value -> ECX */
     cg_emit_binop(g, bop, ct, 0, 0, 0, 0, 0);
     cg_convert_to(g, lt, ct);
-    cg_lv_store_int(g, &ref, lt);
+    cg_lv_store_int(g, ref, lt);
+}
+
+/* Phase 2-B slice: scalar /= and %= with a 64-bit or 32-bit common type. */
+static void cg_gen_scalar_divmod_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+
+    cg_lv_ref_init(g, &ref, n);
+    if (cg_i64_type(n->cast_ty))
+        cg_gen_i64_divmod_lv(g, n, &ref);
+    else
+        cg_gen_i32_divmod_lv(g, n, &ref);
+}
+
+/* Bit-field /= and %= with a 32/64-bit common type.  Wide-common cases still
+ * use the legacy cg_bi_gen_bf_narrow_assign path until Phase 2-C. */
+static void cg_gen_bf_divmod_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+
+    cg_lv_ref_init(g, &ref, n);
+    if (cg_i64_type(n->cast_ty))
+        cg_gen_i64_divmod_lv(g, n, &ref);
+    else
+        cg_gen_i32_divmod_lv(g, n, &ref);
 }
 
 /* Phase 1 assignment facade.  This is the single non-atomic ND_ASSIGN entry;
@@ -2202,6 +2225,12 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
         return;
     }
     if (cg_bf_lvalue(n->lhs)) {
+        if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
+            n->cast_ty && !cc_bitint_wide(n->cast_ty) &&
+            !cg_fp_type(n->cast_ty) && !cg_cx_type(n->cast_ty)) {
+            cg_gen_bf_divmod_ref(g, n);
+            return;
+        }
         if (cg_i64_type(lt)) {
             i64_gen_bf_assign(g, n);
             /* Old path went through cg_i64_gen_expr, whose public wrapper
