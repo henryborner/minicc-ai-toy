@@ -286,6 +286,13 @@ static int rt_is_hex_digit(int c) {
     return d >= 0 && d < 16;
 }
 
+/* ISO C23 7.24.1.7: an optional 0b/0B prefix is only consumed when at least
+ * one binary digit follows it (otherwise the '0' stays a valid digit). */
+static int rt_is_bin_digit(int c) {
+    int d = rt_digit_value(c);
+    return d >= 0 && d < 2;
+}
+
 static unsigned long rt_parse_ulong(const char *s, char **endptr, int base,
                                     int *negative, int *any, int *overflow) {
     unsigned long value = 0;
@@ -311,17 +318,26 @@ static unsigned long rt_parse_ulong(const char *s, char **endptr, int base,
         s++;
     }
     if (base == 0) {
-        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X') &&
-            rt_is_hex_digit((unsigned char)s[2])) {
-            base = 16;
-            s += 2;
-        } else if (s[0] == '0') {
-            base = 8;
+        if (s[0] == '0') {
+            if ((s[1] == 'x' || s[1] == 'X') &&
+                rt_is_hex_digit((unsigned char)s[2])) {
+                base = 16;
+                s += 2;
+            } else if ((s[1] == 'b' || s[1] == 'B') &&
+                       rt_is_bin_digit((unsigned char)s[2])) {
+                base = 2;
+                s += 2;
+            } else {
+                base = 8;
+            }
         } else {
             base = 10;
         }
     } else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') &&
                rt_is_hex_digit((unsigned char)s[2])) {
+        s += 2;
+    } else if (base == 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B') &&
+               rt_is_bin_digit((unsigned char)s[2])) {
         s += 2;
     }
 

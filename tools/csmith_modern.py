@@ -1130,7 +1130,11 @@ class RandomProgramBuilder:
             return
 
         # +=, -=, *= : allow cross-type FP AND _Complex RHS on integer LHS!
-        if not lty.is_wide_bitint and self.r.chance(30):
+        # Narrow/mid _BitInt is excluded: its pre-clamp values (-4..11) and
+        # 2.5x RHS can leave the representable range, and a real-to-integer
+        # conversion out of range is UB (C23 6.3.1.4), not a compiler bug.
+        if (not lty.is_wide_bitint and lty.kind != "bitint"
+                and self.r.chance(30)):
             rty = self.r.pick((STD_TYPES[11], STD_TYPES[12], STD_TYPES[13], STD_TYPES[14]))
             # Keep LHS bounded so (lhs op rhs) fits cleanly in lty without UB
             if lty.unsigned:

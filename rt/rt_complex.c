@@ -39,30 +39,49 @@ static void cx_mul(double ar, double ai, double br, double bi,
 }
 
 /* Smith's scaled division: never overflows or underflows for large/small
- * magnitudes (the classic `(a+bi)/(c+di)` formula does). */
+ * magnitudes (the classic `(a+bi)/(c+di)` formula does).  If both components
+ * come out NaN, recover the infinity/zero limits required by C23 Annex G.5.1
+ * (infinite/zero, infinite/finite and finite/infinite operands). */
 static void cx_div(double ar, double ai, double br, double bi,
                    double *re, double *im)
 {
+    double x;
+    double y;
+
     if (fabs(br) >= fabs(bi)) {
-        double r;
-        double den;
-        if (br == 0.0 && bi == 0.0) {
-            *re = NAN;
-            *im = NAN;
-            return;
-        }
-        r = bi / br;
-        den = br + bi * r;
-        *re = (ar + ai * r) / den;
-        *im = (ai - ar * r) / den;
+        double r = bi / br;
+        double den = br + bi * r;
+        x = (ar + ai * r) / den;
+        y = (ai - ar * r) / den;
     } else {
-        double r;
-        double den;
-        r = br / bi;
-        den = br * r + bi;
-        *re = (ar * r + ai) / den;
-        *im = (ai * r - ar) / den;
+        double r = br / bi;
+        double den = br * r + bi;
+        x = (ar * r + ai) / den;
+        y = (ai * r - ar) / den;
     }
+
+    if (isnan(x) && isnan(y)) {
+        if (br == 0.0 && bi == 0.0 && (!isnan(ar) || !isnan(ai))) {
+            /* nonzero / zero -> infinity, sign of the zero denominator */
+            x = copysign(INFINITY, br) * ar;
+            y = copysign(INFINITY, br) * ai;
+        } else if ((isinf(ar) || isinf(ai)) && isfinite(br) && isfinite(bi)) {
+            /* infinite / finite -> box the infinities and recompute */
+            double sa = copysign(isinf(ar) ? 1.0 : 0.0, ar);
+            double sb = copysign(isinf(ai) ? 1.0 : 0.0, ai);
+            x = INFINITY * (sa * br + sb * bi);
+            y = INFINITY * (sb * br - sa * bi);
+        } else if ((isinf(br) || isinf(bi)) && isfinite(ar) && isfinite(ai)) {
+            /* finite / infinite -> signed zero */
+            double sc = copysign(isinf(br) ? 1.0 : 0.0, br);
+            double sd = copysign(isinf(bi) ? 1.0 : 0.0, bi);
+            x = 0.0 * (ar * sc + ai * sd);
+            y = 0.0 * (ai * sc - ar * sd);
+        }
+    }
+
+    *re = x;
+    *im = y;
 }
 
 static void cx_exp(double ar, double ai, double *re, double *im)
@@ -307,8 +326,6 @@ void impl_ccosh(double ar, double ai, double *out)
 
 void impl_ctanh(double ar, double ai, double *out)
 {
-    double d;
-
     if (isnan(ai) || isinf(ai)) {
         out[0] = isinf(ar) ? copysign(1.0, ar) : NAN;
         out[1] = isinf(ar) ? 0.0 : NAN;
@@ -337,9 +354,19 @@ void impl_ctanh(double ar, double ai, double *out)
         }
         return;
     }
-    d = cosh(2.0 * ar) + cos(2.0 * ai);
-    out[0] = sinh(2.0 * ar) / d;
-    out[1] = sin(2.0 * ai) / d;
+    /* Use sinh^2(x) + cos^2(y) instead of cosh(2x) + cos(2y): the latter
+     * cancels two values near 1/-1 and loses all precision for tiny x near a
+     * pole (|cos(y)| << 1). */
+    {
+        double sh = sinh(ar);
+        double ch = cosh(ar);
+        double sy = sin(ai);
+        double cy = cos(ai);
+        double den = sh * sh + cy * cy;
+
+        out[0] = (sh * ch) / den;
+        out[1] = (sy * cy) / den;
+    }
 }
 
 void impl_casin(double ar, double ai, double *out)
