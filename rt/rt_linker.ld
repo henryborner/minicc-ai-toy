@@ -21,6 +21,9 @@ SECTIONS
     .rodata : ALIGN(16) {
         *(.rodata)
         *(.rodata.*)
+        __init_array_start = .;
+        KEEP(*(.init_array*))
+        __init_array_end = .;
     }
 
     .data : ALIGN(16) {
@@ -33,9 +36,9 @@ SECTIONS
         LONG(0)
     }
 
-    . = ALIGN(16);
     __image_end = .;
 
+    . = ALIGN(16);
     __bss_start = .;
     __bss_end = .;
     __bss_size = 0;

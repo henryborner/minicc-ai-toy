@@ -31,9 +31,9 @@ SECTIONS
         *(.data.*)
     }
 
-    . = ALIGN(16);
     __image_end = .;
 
+    . = ALIGN(16);
     __bss_start = .;
     .bss (NOLOAD) : ALIGN(16) {
         *(.bss)

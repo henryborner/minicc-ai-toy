@@ -20,6 +20,8 @@
         extern __entry_offset
         extern __image_size
         extern __bss_size
+        extern __init_array_start
+        extern __init_array_end
 
 %ifndef RT_BLOB_MODE
         extern main
@@ -68,6 +70,17 @@ _start:
         push    eax                 ; argc
 
         call    rt_init
+
+        ; Run C++ global constructors registered in .init_array.
+        mov     esi, __init_array_start
+        mov     edi, __init_array_end
+.init_loop:
+        cmp     esi, edi
+        jae     .init_done
+        call    dword [esi]
+        add     esi, 4
+        jmp     .init_loop
+.init_done:
 
 %ifdef RT_BLOB_MODE
         call    dword [0x00400018]
