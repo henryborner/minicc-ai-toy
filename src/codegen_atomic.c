@@ -712,8 +712,21 @@ void cg_gen_atomic_assign(CgGen *g, Node *n)
     Type *vt = lhs ? lhs->type : NULL;
     Op bop;
 
-    if (!vt || !cc_is_scalar(vt))
+    if (!vt)
         return;
+    if (!cc_is_scalar(vt)) {
+        cg_err(g, n, "unsupported atomic assignment type");
+        return;
+    }
+    if (vt->kind == TY_CFLOAT || vt->kind == TY_CDOUBLE ||
+        (vt->kind == TY_BITINT && vt->bitint_width > 64)) {
+        cg_err(g, n, "unsupported atomic complex/wide assignment");
+        return;
+    }
+    if (cg_fp_type(vt) && n->op != OP_ASSIGN) {
+        cg_err(g, n, "unsupported atomic floating-point compound assignment");
+        return;
+    }
 
     if (n->op == OP_ASSIGN) {
         if (vt->size == 8) {
