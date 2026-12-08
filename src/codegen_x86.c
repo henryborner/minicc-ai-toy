@@ -2317,6 +2317,11 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
             cg_gen_bf_fp_ref(g, n);
             return;
         }
+        if (n->rhs && n->rhs->type && cg_fp_type(n->rhs->type) &&
+            cg_i64_type(lt)) {
+            cg_gen_bf_i64_fp_ref(g, n);
+            return;
+        }
         if (n->op != OP_SHL_ASSIGN && n->op != OP_SHR_ASSIGN &&
             rt && !cg_i64_type(rt) && !cc_bitint_wide(rt) &&
             !cg_fp_type(rt) && !cg_cx_type(rt) &&

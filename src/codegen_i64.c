@@ -556,40 +556,6 @@ void i64_gen_bf_assign(CgGen *g, Node *n)
         return;
     }
 
-    if (n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
-        Op bop = i64_base_op(n->op);
-        int is_f32 = (n->rhs->type->kind == TY_FLOAT);
-        Type *ft = is_f32 ? g->cc->ty_float : g->cc->ty_double;
-        cg_gen_addr(g, n->lhs);
-        emit8(g, 0x50);                 /* push eax (address) */
-        i64_mov_eax_esp(g, 0);
-        cg_bf_read_unit(g, m);          /* old value in EDX:EAX */
-        cg_fp_convert(g, ft, m->type);
-        emit8(g, 0x83); emit8(g, 0xEC); emit8(g, 0x08); /* sub esp, 8 */
-        if (is_f32) {
-            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
-        } else {
-            emit8(g, 0xDD); emit8(g, 0x1C); emit8(g, 0x24); /* fstp qword [esp] */
-        }
-        cg_gen_expr(g, n->rhs);
-        cg_fp_convert(g, ft, n->rhs->type);
-        emit8(g, is_f32 ? 0xD8 : 0xDC);
-        if (bop == OP_ADD)      emit8(g, 0x04);         /* fadd [esp] */
-        else if (bop == OP_SUB) emit8(g, 0x2C);         /* fsubr [esp] */
-        else if (bop == OP_MUL) emit8(g, 0x0C);         /* fmul [esp] */
-        else                    emit8(g, 0x3C);         /* fdivr [esp] */
-        emit8(g, 0x24);
-        if (is_f32) {
-            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
-            emit8(g, 0xD9); emit8(g, 0x04); emit8(g, 0x24); /* fld dword [esp] */
-        }
-        i64_add_esp(g, 8);
-        cg_fp_convert(g, m->type, ft);
-        emit8(g, 0x59);                 /* pop ecx (address) */
-        cg_bf_store_unit(g, m);
-        return;
-    }
-
     {
         Op bop = i64_base_op(n->op);
         Type *op_ty = (n->cast_ty && cg_i64_type(n->cast_ty))
@@ -635,6 +601,45 @@ void cg_gen_bf_i64_binop_ref(CgGen *g, Node *n)
     cg_convert_to(g, lt, ct);
     if (lt->kind == TY_BITINT)
         cg_bitint_norm(g, lt);
+    cg_lv_store_int(g, &ref, lt);
+}
+
+void cg_gen_bf_i64_fp_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+    Type *lt = n->lhs->type;
+    int is_f32 = (n->rhs->type->kind == TY_FLOAT);
+    Type *ft = is_f32 ? g->cc->ty_float : g->cc->ty_double;
+
+    cg_lv_ref_init(g, &ref, n);
+    if (!ref.addr_off)
+        return;
+    if (n->op == OP_ASSIGN) {
+        cg_gen_expr(g, n->rhs);
+        cg_fp_convert(g, lt, n->rhs->type);
+        cg_lv_store_int(g, &ref, lt);
+        return;
+    }
+    cg_lv_load_int(g, &ref, lt);
+    cg_fp_convert(g, ft, lt);
+    emit8(g, 0x83);
+    emit8(g, 0xEC);
+    emit8(g, 8);                    /* sub esp, 8 */
+    emit8(g, is_f32 ? 0xD9 : 0xDD);
+    emit8(g, 0x1C);
+    emit8(g, 0x24);                 /* fstp dword/qword [esp] */
+    cg_gen_expr(g, n->rhs);
+    cg_fp_convert(g, ft, n->rhs->type);
+    emit8(g, is_f32 ? 0xD8 : 0xDC);
+    if (n->op == OP_ADD_ASSIGN)      emit8(g, 0x04);
+    else if (n->op == OP_SUB_ASSIGN) emit8(g, 0x2C);
+    else if (n->op == OP_MUL_ASSIGN) emit8(g, 0x0C);
+    else                             emit8(g, 0x3C); /* fdivr [esp] */
+    emit8(g, 0x24);
+    emit8(g, 0x83);
+    emit8(g, 0xC4);
+    emit8(g, 8);                    /* add esp, 8 */
+    cg_fp_convert(g, lt, ft);
     cg_lv_store_int(g, &ref, lt);
 }
 
