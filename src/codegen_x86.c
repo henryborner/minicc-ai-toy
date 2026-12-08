@@ -2109,7 +2109,7 @@ static void cg_gen_i64_divmod_lv(CgGen *g, Node *n, CgLvRef *ref)
     cg_emit_call_name(g, fn, NULL);
     emit8(g, 0x83);
     emit8(g, 0xC4);
-    emit8(g, 16);                   /* add esp, 16 */
+    emit8(g, 24);                   /* add esp, 24 (old + rhs + lhs) */
     if (ct->kind == TY_BITINT)
         cg_bitint_norm(g, ct);
     cg_convert_to(g, lt, ct);
