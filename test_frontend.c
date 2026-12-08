@@ -3918,7 +3918,6 @@ static void test_m18_opt(void)
     static const unsigned char p_cmp[] = { 0x83, 0xF8, 0x05 };
     static const unsigned char p_store7[] = { 0xB8, 0x07, 0x00, 0x00, 0x00 };
     static const unsigned char p_byte_load[] = { 0x0F, 0xBE, 0x00 };
-    static const unsigned char p_byte_load_ecx[] = { 0x0F, 0xBE, 0x01 };
     static const unsigned char p_byte_store[] = { 0x88, 0x45 };
     static const unsigned char p_word_store[] = { 0x66, 0x89, 0x45 };
     CgOutput out0;
@@ -3957,8 +3956,6 @@ static void test_m18_opt(void)
           "M18 -O1 still emits the body of `if (0)`");
     check(ok0 && buf_has(&out0.text, p_byte_load, 3),
           "M18 byte load keeps its ModRM byte (EAX base)");
-    check(ok0 && buf_has(&out0.text, p_byte_load_ecx, 3),
-          "M18 byte load keeps its ModRM byte (ECX base)");
     check(ok1 && buf_has(&out1.text, p_byte_load, 3),
           "M18 -O1 byte load keeps its ModRM byte");
     check(ok1 && buf_has(&out1.text, p_byte_store, 2),
@@ -3970,6 +3967,31 @@ static void test_m18_opt(void)
 
     cg_output_free(&out0);
     cg_output_free(&out1);
+    cc_free(cc);
+}
+
+static void test_m18_addc_byte_load(void)
+{
+    CcState *cc = make_cc();
+    CgOutput out;
+    static const unsigned char p_eax[] = { 0x0F, 0xBE, 0x00 };
+    static const unsigned char p_ecx[] = { 0x0F, 0xBE, 0x01 };
+    int ok;
+
+    printf("[test] M18 isolated addc byte load\n");
+    check(parse_ok(cc, "m18_addc.c",
+                   "void addc(char *p, int n) { *p += n; }\n"),
+          "M18 addc source parses");
+    check(cc_error_count(cc) == 0, "M18 addc has no diagnostics");
+    cg_output_init(&out, cc);
+    out.opt_level = 0;
+    ok = cg_generate(cc, &out) == 0 && cc_error_count(cc) == 0;
+    check(ok, "M18 addc code-generates");
+    check(ok && buf_has(&out.text, p_eax, 3),
+          "M18 addc byte load uses EAX base");
+    check(ok && !buf_has(&out.text, p_ecx, 3),
+          "M18 addc byte load no longer uses ECX base");
+    cg_output_free(&out);
     cc_free(cc);
 }
 
@@ -8538,6 +8560,7 @@ int main(int argc, char **argv)
     test_m17b_inline_asm();
     test_m19_asm();
     test_m18_opt();
+    test_m18_addc_byte_load();
     test_c11_generic();
     test_c11_utf_literals();
     test_c23_lex_keywords();

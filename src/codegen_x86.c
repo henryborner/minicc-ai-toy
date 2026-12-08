@@ -2392,7 +2392,7 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
         return;
     }
     if (!type_is_pointerish(lt) && !type_is_aggregate(lt) &&
-        lt->size == 4 &&
+        (lt->size == 1 || lt->size == 2 || lt->size == 4) &&
         rt && !cg_i64_type(rt) && !cc_bitint_wide(rt) &&
         !cg_fp_type(rt) && !cg_cx_type(rt) && !type_is_aggregate(rt) &&
         (!n->cast_ty ||
