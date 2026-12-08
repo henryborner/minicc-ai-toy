@@ -19,13 +19,21 @@
 #define MINIOS_EV_CLOSE      5
 #define MINIOS_EV_RESIZE     6
 #define MINIOS_EV_WHEEL      7
+#define MINIOS_EV_KEY_UP     8
 
 #define MINIOS_CANVAS_FIXED_SIZE    1u
 #define MINIOS_CANVAS_CLOSE_CONFIRM 2u
 #define MINIOS_CANVAS_DESKTOP       4u
 
+/* ---- minios_canvas_capture() flags ---- */
+#define MINIOS_CAPTURE_KEYBOARD 1
+#define MINIOS_CAPTURE_MOUSE    2
+
 /* ---- Special key codes (match gui.c special-key encoding) ---- */
 #define MINIOS_KEY_ESC    27
+#define MINIOS_KEY_SHIFT  0xF0
+#define MINIOS_KEY_CTRL   0xF1
+#define MINIOS_KEY_ALT    0xF2
 #define MINIOS_KEY_UP     0xF7
 #define MINIOS_KEY_DOWN   0xF8
 #define MINIOS_KEY_LEFT   0xF9
@@ -265,7 +273,7 @@ void minios_canvas_present(void);
 int minios_canvas_event(struct minios_canvas_event *ev);
 void minios_canvas_size(int *w, int *h);
 void minios_screen_size(int *w, int *h);
-int minios_canvas_capture(int on);
+int minios_canvas_capture(int flags); /* MINIOS_CAPTURE_* */
 int minios_canvas_config(int w, int h, int min_w, int min_h, uint32_t flags);
 int minios_canvas_set_title(const char *title);
 int minios_clip_set(const char *buf, uint32_t len);

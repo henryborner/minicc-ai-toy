@@ -50,11 +50,13 @@ _start:
         fninit
         fldcw   [rt_fpu_cw]
 
-        ; The kernel pushes argc at [esp] and argv at [esp+4] below 0x500000
-        ; (the 64 KiB user stack lives at 0x4F0000..0x500000 in M13b).
+        ; The kernel pushes argc at [esp] and argv at [esp+4] below the user
+        ; stack top.  The stack now lives at 0x800000..0x900000 (HEAP_VIRT_BASE
+        ; starts at 0x900000); anything at or above the heap is not a task
+        ; stack, so fall back to an empty argv there.
         xor     eax, eax
         mov     edx, rt_empty_argv
-        cmp     esp, 0x00500000
+        cmp     esp, 0x00900000
         jae     .no_args
         mov     eax, [esp]
         lea     edx, [esp + 4]

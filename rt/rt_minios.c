@@ -232,8 +232,8 @@ void minios_canvas_blit32(int x, int y, int w, int h, const uint32_t *pixels) {
     rt_canvas_cmd(&cmd);
 }
 
-int minios_canvas_capture(int on) {
-    return sys_canvas_ctl(8, (const char *)(uintptr_t)(on ? 1u : 0u));
+int minios_canvas_capture(int flags) {
+    return sys_canvas_ctl(8, (const char *)(uintptr_t)(uint32_t)flags);
 }
 
 int minios_canvas_config(int w, int h, int min_w, int min_h, uint32_t flags) {
