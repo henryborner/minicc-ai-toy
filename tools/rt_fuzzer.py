@@ -1265,7 +1265,12 @@ class RuntimeDiffHarness:
         rt_inc = rt_dir / "include"
         if not rt_inc.is_dir():
             return f"missing runtime include dir: {rt_inc}"
-        self.work_dir = pathlib.Path(tempfile.mkdtemp(prefix="minicc-rtdiff-"))
+        build_dir = self.repo_dir / "build"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir = build_dir / "rtdiff"
+        if self.work_dir.exists():
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
         try:
             # Copy rt/*.c into work_dir alongside our host rt_syscall.h shim.
             (self.work_dir / "rt_syscall.h").write_text(HOST_SYSCALL_SHIM, encoding="utf-8")

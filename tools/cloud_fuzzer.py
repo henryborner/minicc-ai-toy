@@ -375,7 +375,10 @@ class CloudFuzzer:
         missing = [str(p) for p in rt_sources if not p.is_file()]
         if missing:
             return "Missing C23 runtime source(s): " + ", ".join(missing)
-        self.rt_dir = pathlib.Path(tempfile.mkdtemp(prefix="minicc-c23rt-"))
+        self.rt_dir = self.repo_dir / "build" / "c23rt"
+        if self.rt_dir.exists():
+            shutil.rmtree(self.rt_dir, ignore_errors=True)
+        self.rt_dir.mkdir(parents=True, exist_ok=True)
         objs = []
         for src in rt_sources:
             obj = self.rt_dir / (src.stem + ".o")
@@ -429,6 +432,10 @@ class CloudFuzzer:
             except (OSError, subprocess.SubprocessError):
                 pass
 
+        missing = [p for p in objs if not pathlib.Path(p).is_file()]
+        if missing:
+            return ("C23 runtime objects were not created: "
+                    + ", ".join(missing))
         self.rt_objs = objs
         return None
 
