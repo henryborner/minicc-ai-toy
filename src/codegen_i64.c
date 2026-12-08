@@ -558,9 +558,7 @@ void i64_gen_bf_assign(CgGen *g, Node *n)
 
     {
         Op bop = i64_base_op(n->op);
-        Type *op_ty = (n->cast_ty && cg_i64_type(n->cast_ty))
-                          ? n->cast_ty
-                          : n->type;
+        Type *op_ty = n->cast_ty ? n->cast_ty : n->type;
         cg_gen_addr(g, n->lhs);
         emit8(g, 0x50);                 /* push eax (address) */
         i64_mov_eax_esp(g, 0);
@@ -704,9 +702,7 @@ void i64_gen_assign(CgGen *g, Node *n)
 
     {
         Op bop = i64_base_op(n->op);
-        Type *op_ty = (n->cast_ty && cg_i64_type(n->cast_ty))
-                          ? n->cast_ty
-                          : n->type;
+        Type *op_ty = n->cast_ty ? n->cast_ty : n->type;
         cg_gen_addr(g, n->lhs);
         emit8(g, 0x50);                 /* push eax (address) */
         i64_mov_ecx_eax(g);
