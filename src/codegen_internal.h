@@ -104,6 +104,32 @@ void cg_add_fix(CgGen *g, int patch_sec, int patch_off, int kind,
 
 /* Core 32-bit generator entry points shared with codegen_i64.c / fp. */
 void cg_gen_expr(CgGen *g, Node *n);
+/* Phase 2 lvalue abstraction: the destination address is evaluated once into
+ * an EBP-relative slot; load/store helpers never re-evaluate the lvalue. */
+typedef struct {
+    Node   *expr;
+    Type   *type;
+    Member *member;    /* non-NULL for a bit-field lvalue */
+} CgLValue;
+
+typedef struct {
+    CgLValue lv;
+    int addr_off;      /* [ebp+addr_off] holds the evaluated address */
+} CgLvRef;
+
+void cg_lv_ref_init(CgGen *g, CgLvRef *ref, Node *assign);
+void cg_lv_addr(CgGen *g, const CgLvRef *ref);
+void cg_lv_load_int(CgGen *g, const CgLvRef *ref, Type *as);
+void cg_lv_store_int(CgGen *g, const CgLvRef *ref, Type *from);
+void cg_lv_load_fp(CgGen *g, const CgLvRef *ref, Type *as);
+void cg_lv_store_fp(CgGen *g, const CgLvRef *ref, Type *from);
+
+/* Address-in-EAX variants used by the lvalue helpers (never evaluate a Node
+ * for the destination). */
+void cg_bi_load_addr_to_scalar(CgGen *g, Type *src, Type *target);
+void cg_bi_store_int_to_ptr(CgGen *g, Type *src, Type *target);
+void cg_fp_store_keep_ecx(CgGen *g, Type *t);
+
 /* Phase 1 assignment facade: the single non-atomic ND_ASSIGN entry. */
 void cg_gen_assign_unified(CgGen *g, Node *n);
 /* Legacy assign implementations called by the facade (Phase 1 only). */

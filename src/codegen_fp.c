@@ -579,6 +579,11 @@ static void fp_store_keep_ecx(CgGen *g, Type *t)
     }
 }
 
+void cg_fp_store_keep_ecx(CgGen *g, Type *t)
+{
+    fp_store_keep_ecx(g, t);
+}
+
 /* cdecl argument push: ST(0) -> [esp], popping the x87 stack. */
 void cg_fp_push_arg(CgGen *g, Type *t)
 {

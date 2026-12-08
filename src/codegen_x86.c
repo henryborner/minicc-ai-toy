@@ -2147,6 +2147,27 @@ static void cg_gen_assign(CgGen *g, Node *n)
     }
 }
 
+/* Phase 2-B slice: 32-bit scalar /= and %= through the lvalue abstraction.
+ * Wider/bit-field/FP/complex cases stay on the legacy paths until their
+ * cores are migrated. */
+static void cg_gen_scalar_divmod_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+    Type *lt = n->lhs->type;
+    Type *ct = n->cast_ty;
+    Op bop = compound_base_op(n->op);
+
+    cg_lv_ref_init(g, &ref, n);
+    cg_lv_load_int(g, &ref, ct);        /* old value in EAX */
+    emit_push_eax(g);
+    cg_gen_expr(g, n->rhs);
+    cg_convert_to(g, ct, n->rhs->type);
+    emit_pop_ecx(g);                    /* old value -> ECX */
+    cg_emit_binop(g, bop, ct, 0, 0, 0, 0, 0);
+    cg_convert_to(g, lt, ct);
+    cg_lv_store_int(g, &ref, lt);
+}
+
 /* Phase 1 assignment facade.  This is the single non-atomic ND_ASSIGN entry;
  * it routes to the existing implementations without changing their behavior.
  * The routing order mirrors the old cg_gen_expr hijack order:
@@ -2177,6 +2198,15 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
             cg_cx_gen_bf_assign(g, n);
         else
             cg_cx_gen_assign(g, n);
+        return;
+    }
+    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
+        !cg_bf_lvalue(n->lhs) &&
+        !cg_i64_type(lt) && !cc_bitint_wide(lt) && !cg_fp_type(lt) &&
+        rt && !cg_i64_type(rt) && !cc_bitint_wide(rt) && !cg_fp_type(rt) &&
+        n->cast_ty && !cg_i64_type(n->cast_ty) &&
+        !cc_bitint_wide(n->cast_ty) && !cg_fp_type(n->cast_ty)) {
+        cg_gen_scalar_divmod_ref(g, n);
         return;
     }
     if (cg_bf_lvalue(n->lhs)) {
@@ -2732,6 +2762,142 @@ void cg_bf_extend_value(CgGen *g, Member *m)
         emit8(g, 0x31);
         emit8(g, 0xD2);         /* xor edx, edx */
     }
+}
+
+void cg_lv_ref_init(CgGen *g, CgLvRef *ref, Node *assign)
+{
+    Node *lhs = assign ? assign->lhs : NULL;
+
+    ref->lv.expr = lhs;
+    ref->lv.type = lhs ? lhs->type : NULL;
+    ref->lv.member = (lhs && cg_bf_lvalue(lhs)) ? lhs->member : NULL;
+    ref->addr_off = assign ? assign->assign_off : 0;
+    if (!lhs || !ref->addr_off) {
+        cg_err(g, lhs, "internal error: assignment lvalue has no address slot");
+        return;
+    }
+    cg_gen_addr(g, lhs);            /* evaluate the lvalue exactly once */
+    emit_mov_ebp_disp_eax(g, ref->addr_off);
+}
+
+void cg_lv_addr(CgGen *g, const CgLvRef *ref)
+{
+    emit_mov_eax_ebp_disp(g, ref->addr_off);
+}
+
+void cg_lv_load_int(CgGen *g, const CgLvRef *ref, Type *as)
+{
+    cg_lv_addr(g, ref);
+    if (ref->lv.member) {
+        cg_bf_read_unit(g, ref->lv.member);
+        if (as)
+            cg_convert_to(g, as, ref->lv.member->type);
+    } else if (ref->lv.type && cc_bitint_wide(ref->lv.type)) {
+        cg_bi_load_addr_to_scalar(g, ref->lv.type, as);
+    } else {
+        cg_load(g, ref->lv.type);
+        if (as)
+            cg_convert_to(g, as, ref->lv.type);
+    }
+}
+
+void cg_lv_store_int(CgGen *g, const CgLvRef *ref, Type *from)
+{
+    if (!from)
+        return;
+    if (ref->lv.member) {
+        if (cg_i64_type(from)) {
+            emit8(g, 0x52);         /* push edx */
+            emit_push_eax(g);
+        } else {
+            emit_push_eax(g);
+        }
+        cg_lv_addr(g, ref);
+        emit_mov_ecx_eax(g);
+        if (cg_i64_type(from)) {
+            emit_pop_eax(g);
+            emit8(g, 0x5A);         /* pop edx */
+        } else {
+            emit_pop_eax(g);
+        }
+        cg_bf_extend_value(g, ref->lv.member);
+        cg_bf_store_unit(g, ref->lv.member);
+        return;
+    }
+    if (ref->lv.type && cc_bitint_wide(ref->lv.type)) {
+        if (!cg_i64_type(from)) {
+            if (from->is_unsigned || from->kind == TY_BOOL ||
+                from->kind == TY_PTR) {
+                emit8(g, 0x31);
+                emit8(g, 0xD2);     /* xor edx, edx */
+            } else {
+                emit_cdq(g);
+            }
+        }
+        emit8(g, 0x89);
+        emit8(g, 0xC1);             /* mov ecx, eax (value lo) */
+        cg_lv_addr(g, ref);
+        emit_push_eax(g);           /* [esp] = destination */
+        emit8(g, 0x89);
+        emit8(g, 0xC8);             /* mov eax, ecx (restore value lo) */
+        cg_bi_store_int_to_ptr(g, from, ref->lv.type);
+        emit8(g, 0x83);
+        emit8(g, 0xC4);
+        emit8(g, 4);                /* drop destination slot */
+        return;
+    }
+    if (cg_i64_type(from)) {
+        emit8(g, 0x52);             /* push edx */
+        emit_push_eax(g);
+    } else {
+        emit_push_eax(g);
+    }
+    cg_lv_addr(g, ref);
+    emit_mov_ecx_eax(g);
+    if (cg_i64_type(from)) {
+        emit_pop_eax(g);
+        emit8(g, 0x5A);             /* pop edx */
+    } else {
+        emit_pop_eax(g);
+    }
+    cg_store_ecx(g, from);
+}
+
+void cg_lv_load_fp(CgGen *g, const CgLvRef *ref, Type *as)
+{
+    cg_lv_addr(g, ref);
+    if (ref->lv.member) {
+        cg_bf_read_unit(g, ref->lv.member);
+        cg_fp_convert(g, as, ref->lv.member->type);
+    } else if (ref->lv.type && cc_bitint_wide(ref->lv.type)) {
+        cg_bi_load_addr_to_fp(g, ref->lv.type, as);
+    } else {
+        cg_fp_load_eax(g, ref->lv.type);
+        if (as)
+            cg_fp_convert(g, as, ref->lv.type);
+    }
+}
+
+void cg_lv_store_fp(CgGen *g, const CgLvRef *ref, Type *from)
+{
+    if (ref->lv.member) {
+        cg_fp_convert(g, ref->lv.member->type, from);
+        cg_lv_store_int(g, ref, ref->lv.member->type);
+        return;
+    }
+    if (ref->lv.type && cc_bitint_wide(ref->lv.type)) {
+        cg_lv_addr(g, ref);
+        emit_push_eax(g);           /* [esp] = destination */
+        cg_bi_store_fp_to_ptr(g, ref->lv.type);
+        emit8(g, 0x83);
+        emit8(g, 0xC4);
+        emit8(g, 4);                /* drop destination slot */
+        return;
+    }
+    cg_fp_convert(g, ref->lv.type, from);
+    cg_lv_addr(g, ref);
+    emit_mov_ecx_eax(g);
+    cg_fp_store_keep_ecx(g, ref->lv.type);
 }
 
 void cg_gen_bf_load(CgGen *g, Node *n)

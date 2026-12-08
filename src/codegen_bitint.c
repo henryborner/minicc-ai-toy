@@ -202,20 +202,14 @@ static void bi_ecx_to_fp(CgGen *g, Type *src, Type *target)
     }
 }
 
-void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
+static void bi_ecx_to_scalar(CgGen *g, Type *src, Type *target)
 {
-    if (!target)
+    if (!target || !src)
         return;
-    if (!n || !n->type || !cc_bitint_wide(n->type)) {
-        cg_gen_expr(g, n);
-        cg_convert_to(g, target, n ? n->type : NULL);
-        return;
-    }
     if (target->kind == TY_BOOL) {
-        cg_bi_gen_expr(g, n);           /* address in EAX */
-        b_push_imm(g, n->type->bitint_width);
-        emit_push_eax(g);
-        b_call_rt(g, "__bi_is_zero", n);
+        b_push_imm(g, src->bitint_width);
+        emit8(g, 0x51);                 /* push ecx (source address) */
+        b_call_rt(g, "__bi_is_zero", NULL);
         b_add_esp(g, 8);
         emit8(g, 0x85);
         emit8(g, 0xC0);                 /* test eax, eax */
@@ -227,29 +221,26 @@ void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
         emit8(g, 0xC0);                 /* movzx eax, al */
         return;
     }
-    cg_bi_gen_expr(g, n);               /* address in EAX */
-    emit8(g, 0x89);
-    emit8(g, 0xC1);                     /* mov ecx, eax */
 
-    if (cg_fp_type(target) && n->type->bitint_width > 64) {
-        bi_ecx_to_fp(g, n->type, target);
+    if (cg_fp_type(target) && src->bitint_width > 64) {
+        bi_ecx_to_fp(g, src, target);
         return;
     }
 
-    if (cg_fp_type(target) && n->type->bitint_width <= 32) {
+    if (cg_fp_type(target) && src->bitint_width <= 32) {
         /* Only EAX is meaningful for widths that fit in one limb. */
         emit8(g, 0x8B);
         emit8(g, 0x01);                 /* mov eax, [ecx] */
-        if (!n->type->is_unsigned) {
+        if (!src->is_unsigned) {
             emit8(g, 0xC1);
             emit8(g, 0xE0);
-            emit8(g, (unsigned int)(32 - n->type->bitint_width)); /* shl eax */
+            emit8(g, (unsigned int)(32 - src->bitint_width)); /* shl eax */
             emit8(g, 0xC1);
             emit8(g, 0xF8);
-            emit8(g, (unsigned int)(32 - n->type->bitint_width)); /* sar eax */
+            emit8(g, (unsigned int)(32 - src->bitint_width)); /* sar eax */
         }
-        cg_convert_to(g, target, n->type->is_unsigned ? g->cc->ty_uint
-                                                      : g->cc->ty_int);
+        cg_convert_to(g, target, src->is_unsigned ? g->cc->ty_uint
+                                                  : g->cc->ty_int);
         return;
     }
 
@@ -258,10 +249,56 @@ void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
     emit8(g, 0x8B);
     emit8(g, 0x51);
     emit8(g, 0x04);                     /* mov edx, [ecx+4] */
-    if (cg_fp_type(target) && n->type->is_unsigned)
+    if (cg_fp_type(target) && src->is_unsigned)
         cg_convert_to(g, target, g->cc->ty_ullong);
     else
         cg_convert_to(g, target, g->cc->ty_llong);
+}
+
+void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
+{
+    if (!target)
+        return;
+    if (!n || !n->type || !cc_bitint_wide(n->type)) {
+        cg_gen_expr(g, n);
+        cg_convert_to(g, target, n ? n->type : NULL);
+        return;
+    }
+    cg_bi_gen_expr(g, n);               /* address in EAX */
+    emit8(g, 0x89);
+    emit8(g, 0xC1);                     /* mov ecx, eax */
+    bi_ecx_to_scalar(g, n->type, target);
+}
+
+void cg_bi_load_addr_to_scalar(CgGen *g, Type *src, Type *target)
+{
+    emit8(g, 0x89);
+    emit8(g, 0xC1);                     /* mov ecx, eax (address) */
+    bi_ecx_to_scalar(g, src, target);
+}
+
+/* [esp] = destination pointer, EAX/EDX = source scalar value.  Convert the
+ * value to `target` and store it; returns the destination address in EAX.
+ * The caller owns the [esp] slot and must add esp,4 afterwards. */
+void cg_bi_store_int_to_ptr(CgGen *g, Type *src, Type *target)
+{
+    if (!src || !target)
+        return;
+    b_push_imm(g, (src->is_unsigned || src->kind == TY_BOOL ||
+                   src->kind == TY_PTR) ? 1 : 0);
+    emit8(g, 0x52);                     /* push edx (source hi) */
+    emit8(g, 0x50);                     /* push eax (source lo) */
+    b_push_imm(g, target->is_unsigned ? 1 : 0);
+    b_push_imm(g, target->bitint_width);
+    emit8(g, 0xFF);
+    emit8(g, 0x74);
+    emit8(g, 0x24);
+    emit8(g, 20);                       /* push dword [esp+20] (dest) */
+    b_call_rt(g, "__bi_from_i64", NULL);
+    b_add_esp(g, 24);
+    emit8(g, 0x8B);
+    emit8(g, 0x04);
+    emit8(g, 0x24);                     /* mov eax, [esp] (dest) */
 }
 
 void cg_bi_load_addr_to_fp(CgGen *g, Type *src, Type *target)
