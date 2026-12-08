@@ -2295,6 +2295,14 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
             cg_gen_bf_binop_ref(g, n);
             return;
         }
+        if (n->op != OP_SHL_ASSIGN && n->op != OP_SHR_ASSIGN &&
+            cg_i64_type(lt) &&
+            rt && !cc_bitint_wide(rt) && !cg_fp_type(rt) && !cg_cx_type(rt) &&
+            (n->op == OP_ASSIGN ||
+             (n->cast_ty && cg_i64_type(n->cast_ty)))) {
+            cg_gen_bf_i64_binop_ref(g, n);
+            return;
+        }
         if (cg_i64_type(lt)) {
             i64_gen_bf_assign(g, n);
             /* Old path went through cg_i64_gen_expr, whose public wrapper

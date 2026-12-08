@@ -135,6 +135,8 @@ void i64_gen_bf_assign(CgGen *g, Node *n);
 void bi_gen_assign(CgGen *g, Node *n);
 /* Wide-common /=, %= for a narrow scalar/bit-field LHS. */
 void cg_gen_wide_divmod_ref(CgGen *g, Node *n);
+/* 64-bit bit-field simple/non-div compound assignments. */
+void cg_gen_bf_i64_binop_ref(CgGen *g, Node *n);
 void cg_gen_addr(CgGen *g, Node *n);
 void cg_gen_call(CgGen *g, Node *n);
 void cg_load(CgGen *g, Type *t);

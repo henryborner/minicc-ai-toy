@@ -612,6 +612,32 @@ void i64_gen_bf_assign(CgGen *g, Node *n)
     }
 }
 
+void cg_gen_bf_i64_binop_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+    Type *lt = n->lhs->type;
+    Type *ct = n->cast_ty ? n->cast_ty : lt;
+
+    cg_lv_ref_init(g, &ref, n);
+    if (!ref.addr_off)
+        return;
+    if (n->op == OP_ASSIGN) {
+        cg_i64_eval_to(g, n->rhs, lt);
+        cg_lv_store_int(g, &ref, lt);
+        return;
+    }
+    cg_lv_load_int(g, &ref, ct);
+    i64_push_edx_eax(g);            /* lhs on stack */
+    cg_i64_eval_to(g, n->rhs, ct);  /* rhs in EDX:EAX */
+    i64_binop_stack(g, i64_base_op(n->op), ct, n);
+    if (ct->kind == TY_BITINT)
+        cg_bitint_norm(g, ct);
+    cg_convert_to(g, lt, ct);
+    if (lt->kind == TY_BITINT)
+        cg_bitint_norm(g, lt);
+    cg_lv_store_int(g, &ref, lt);
+}
+
 void i64_gen_assign(CgGen *g, Node *n)
 {
     if (cg_bf_lvalue(n->lhs)) {
