@@ -236,6 +236,10 @@ int minios_canvas_capture(int flags) {
     return sys_canvas_ctl(8, (const char *)(uintptr_t)(uint32_t)flags);
 }
 
+int minios_canvas_capture_state(void) {
+    return sys_canvas_ctl(14, 0);
+}
+
 int minios_canvas_config(int w, int h, int min_w, int min_h, uint32_t flags) {
     struct { uint32_t w, h, min_w, min_h, flags; } cfg;
     cfg.w = (w > 0) ? (uint32_t)w : 0u;
