@@ -4152,13 +4152,11 @@ static Node *make_assign(Parser *p, Op op, Node *lhs, Node *rhs, Token *tok)
                                     n->lhs->type->align);
         }
     }
-    /* M11b: keep the destination address in an EBP-relative slot instead of
-     * a stack temporary.  ISO C 7.13.2 requires the caller to survive a
-     * longjmp() back into an assignment such as `r = setjmp(env)`, and the
-     * stack slot below ESP would otherwise be overwritten by longjmp's own
-     * arguments before execution resumes. */
-    if (p->func && n && op == OP_ASSIGN && n->lhs && n->type &&
-        !cc_bitint_wide(n->type) && n->assign_off == 0)
+    /* Phase 2: every assignment gets an EBP-relative destination-address slot.
+     * This covers all compound assignments and wide `_BitInt` simple `=`, which
+     * previously used a raw push/pop (unsafe across setjmp/longjmp and easy to
+     * double-evaluate in the new lvalue abstraction). */
+    if (p->func && n && n->lhs && n->type && n->assign_off == 0)
         n->assign_off = alloc_temp(p, 4, 4);
     return n;
 }
