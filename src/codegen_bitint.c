@@ -277,30 +277,6 @@ void cg_bi_load_addr_to_scalar(CgGen *g, Type *src, Type *target)
     bi_ecx_to_scalar(g, src, target);
 }
 
-/* [esp] = destination pointer, EAX/EDX = source scalar value.  Convert the
- * value to `target` and store it; returns the destination address in EAX.
- * The caller owns the [esp] slot and must add esp,4 afterwards. */
-void cg_bi_store_int_to_ptr(CgGen *g, Type *src, Type *target)
-{
-    if (!src || !target)
-        return;
-    b_push_imm(g, (src->is_unsigned || src->kind == TY_BOOL ||
-                   src->kind == TY_PTR) ? 1 : 0);
-    emit8(g, 0x52);                     /* push edx (source hi) */
-    emit8(g, 0x50);                     /* push eax (source lo) */
-    b_push_imm(g, target->is_unsigned ? 1 : 0);
-    b_push_imm(g, target->bitint_width);
-    emit8(g, 0xFF);
-    emit8(g, 0x74);
-    emit8(g, 0x24);
-    emit8(g, 20);                       /* push dword [esp+20] (dest) */
-    b_call_rt(g, "__bi_from_i64", NULL);
-    b_add_esp(g, 24);
-    emit8(g, 0x8B);
-    emit8(g, 0x04);
-    emit8(g, 0x24);                     /* mov eax, [esp] (dest) */
-}
-
 void cg_bi_load_addr_to_fp(CgGen *g, Type *src, Type *target)
 {
     emit8(g, 0x89);

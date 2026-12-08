@@ -121,13 +121,10 @@ void cg_lv_ref_init(CgGen *g, CgLvRef *ref, Node *assign);
 void cg_lv_addr(CgGen *g, const CgLvRef *ref);
 void cg_lv_load_int(CgGen *g, const CgLvRef *ref, Type *as);
 void cg_lv_store_int(CgGen *g, const CgLvRef *ref, Type *from);
-void cg_lv_load_fp(CgGen *g, const CgLvRef *ref, Type *as);
-void cg_lv_store_fp(CgGen *g, const CgLvRef *ref, Type *from);
 
 /* Address-in-EAX variants used by the lvalue helpers (never evaluate a Node
  * for the destination). */
 void cg_bi_load_addr_to_scalar(CgGen *g, Type *src, Type *target);
-void cg_bi_store_int_to_ptr(CgGen *g, Type *src, Type *target);
 void cg_fp_store_keep_ecx(CgGen *g, Type *t);
 
 /* Phase 1 assignment facade: the single non-atomic ND_ASSIGN entry. */

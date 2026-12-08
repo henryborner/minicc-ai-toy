@@ -2065,45 +2065,6 @@ static void cg_gen_assign(CgGen *g, Node *n)
             cg_store_ecx(g, lt);
             return;
         }
-        if (!ptr_lhs && n->rhs && n->rhs->type && cg_i64_type(n->rhs->type) &&
-            (bop == OP_DIV || bop == OP_MOD)) {
-            /* Usual arithmetic conversions widen LHS to the 64-bit common type
-             * before / or %.  Normalize both operands to `op_ty` when it is a
-             * narrow 33..63-bit _BitInt. */
-            Type *op_ty = (n->cast_ty && cg_i64_type(n->cast_ty))
-                              ? n->cast_ty
-                              : n->rhs->type;
-            int is_u = op_ty->is_unsigned ? 1 : 0;
-            const char *fn = is_u ? (bop == OP_DIV ? "__udivdi3" : "__umoddi3")
-                                  : (bop == OP_DIV ? "__divdi3"  : "__moddi3");
-            cg_gen_addr(g, n->lhs);
-            emit_push_eax(g);
-            emit_mov_ecx_eax(g);
-            cg_load_ecx(g, lt);
-            cg_convert_to(g, lt, lt);
-            emit_push_eax(g);            /* old LHS */
-            cg_i64_eval_to(g, n->rhs, op_ty); /* 64-bit RHS in EDX:EAX */
-            emit_pop_ecx(g);             /* old LHS in ECX */
-            emit8(g, 0x52);              /* push edx (rhs hi) */
-            emit_push_eax(g);            /* push eax (rhs lo) */
-            emit_mov_eax_ecx(g);         /* eax = lhs lo */
-            if (lt && lt->is_unsigned) {
-                emit8(g, 0x31); emit8(g, 0xD2); /* xor edx, edx */
-            } else {
-                emit_cdq(g);
-            }
-            if (op_ty->kind == TY_BITINT)
-                cg_bitint_norm(g, op_ty);
-            emit8(g, 0x52);              /* push edx (lhs hi) */
-            emit_push_eax(g);            /* push eax (lhs lo) */
-            cg_emit_call_name(g, fn, NULL);
-            emit8(g, 0x83); emit8(g, 0xC4); emit8(g, 16);
-            cg_convert_to(g, lt, lt);
-            emit_pop_ecx(g);             /* address */
-            cg_store_ecx(g, lt);
-            return;
-        }
-
         cg_gen_addr(g, n->lhs);
         emit_push_eax(g);
         emit_mov_ecx_eax(g);
@@ -2117,34 +2078,57 @@ static void cg_gen_assign(CgGen *g, Node *n)
         else
             cg_gen_expr(g, n->rhs);  /* rhs in EAX */
         emit_pop_ecx(g);             /* old in ECX */
-        {
-            Type *op_ty = lt;
-            if (bop == OP_DIV || bop == OP_MOD) {
-                if (n->cast_ty && !cg_i64_type(n->cast_ty) &&
-                    !cg_fp_type(n->cast_ty) && !cc_bitint_wide(n->cast_ty)) {
-                    op_ty = n->cast_ty;
-                } else {
-                    int lu = lt && lt->is_unsigned && lt->size >= 4;
-                    int ru = n->rhs && n->rhs->type &&
-                             n->rhs->type->is_unsigned &&
-                             n->rhs->type->size >= 4;
-                    op_ty = (lu || ru) ? g->cc->ty_uint : g->cc->ty_int;
-                }
-                if (op_ty && op_ty->kind == TY_BITINT &&
-                    op_ty->bitint_width < 32) {
-                    cg_bitint_norm(g, op_ty);
-                    emit8(g, 0x91);     /* xchg eax, ecx */
-                    cg_bitint_norm(g, op_ty);
-                    emit8(g, 0x91);     /* xchg eax, ecx */
-                }
-            }
-            cg_emit_binop(g, bop, op_ty, 0, scale, scale_off, ptr_lhs, 0);
-        }
+        cg_emit_binop(g, bop, lt, 0, scale, scale_off, ptr_lhs, 0);
         cg_convert_to(g, lt, lt);
         emit_pop_edx(g);             /* address */
         emit_mov_ecx_edx(g);
         cg_store_ecx(g, lt);
     }
+}
+
+/* Phase 2-B slice: scalar /= and %= with a 64-bit common type.  This covers
+ * long long LHS, _BitInt(33..64), and the original narrow-LHS + wide/64-bit
+ * RHS truncation bug. */
+static void cg_gen_i64_divmod_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+    Type *lt = n->lhs->type;
+    Type *ct = n->cast_ty;
+    Op bop = compound_base_op(n->op);
+    const char *fn;
+
+    if (ct->is_unsigned)
+        fn = (bop == OP_DIV) ? "__udivdi3" : "__umoddi3";
+    else
+        fn = (bop == OP_DIV) ? "__divdi3" : "__moddi3";
+
+    cg_lv_ref_init(g, &ref, n);
+    cg_lv_load_int(g, &ref, ct);    /* old LHS in EDX:EAX */
+    emit8(g, 0x52);                 /* push old hi */
+    emit_push_eax(g);               /* push old lo */
+    cg_i64_eval_to(g, n->rhs, ct);  /* RHS in EDX:EAX */
+    emit8(g, 0x52);                 /* push rhs hi */
+    emit_push_eax(g);               /* push rhs lo */
+    emit8(g, 0x8B);
+    emit8(g, 0x44);
+    emit8(g, 0x24);
+    emit8(g, 0x08);                 /* mov eax, [esp+8] (old lo) */
+    emit8(g, 0x8B);
+    emit8(g, 0x54);
+    emit8(g, 0x24);
+    emit8(g, 0x0C);                 /* mov edx, [esp+12] (old hi) */
+    emit8(g, 0x52);                 /* push lhs hi */
+    emit_push_eax(g);               /* push lhs lo */
+    cg_emit_call_name(g, fn, NULL);
+    emit8(g, 0x83);
+    emit8(g, 0xC4);
+    emit8(g, 16);                   /* add esp, 16 */
+    if (ct->kind == TY_BITINT)
+        cg_bitint_norm(g, ct);
+    cg_convert_to(g, lt, ct);
+    if (lt->kind == TY_BITINT)
+        cg_bitint_norm(g, lt);
+    cg_lv_store_int(g, &ref, lt);
 }
 
 /* Phase 2-B slice: 32-bit scalar /= and %= through the lvalue abstraction.
@@ -2198,6 +2182,14 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
             cg_cx_gen_bf_assign(g, n);
         else
             cg_cx_gen_assign(g, n);
+        return;
+    }
+    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
+        !cg_bf_lvalue(n->lhs) &&
+        n->cast_ty && cg_i64_type(n->cast_ty) &&
+        !cc_bitint_wide(lt) && !cg_fp_type(lt) &&
+        rt && !cc_bitint_wide(rt) && !cg_fp_type(rt)) {
+        cg_gen_i64_divmod_ref(g, n);
         return;
     }
     if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
@@ -2792,8 +2784,6 @@ void cg_lv_load_int(CgGen *g, const CgLvRef *ref, Type *as)
         cg_bf_read_unit(g, ref->lv.member);
         if (as)
             cg_convert_to(g, as, ref->lv.member->type);
-    } else if (ref->lv.type && cc_bitint_wide(ref->lv.type)) {
-        cg_bi_load_addr_to_scalar(g, ref->lv.type, as);
     } else {
         cg_load(g, ref->lv.type);
         if (as)
@@ -2824,28 +2814,6 @@ void cg_lv_store_int(CgGen *g, const CgLvRef *ref, Type *from)
         cg_bf_store_unit(g, ref->lv.member);
         return;
     }
-    if (ref->lv.type && cc_bitint_wide(ref->lv.type)) {
-        if (!cg_i64_type(from)) {
-            if (from->is_unsigned || from->kind == TY_BOOL ||
-                from->kind == TY_PTR) {
-                emit8(g, 0x31);
-                emit8(g, 0xD2);     /* xor edx, edx */
-            } else {
-                emit_cdq(g);
-            }
-        }
-        emit8(g, 0x89);
-        emit8(g, 0xC1);             /* mov ecx, eax (value lo) */
-        cg_lv_addr(g, ref);
-        emit_push_eax(g);           /* [esp] = destination */
-        emit8(g, 0x89);
-        emit8(g, 0xC8);             /* mov eax, ecx (restore value lo) */
-        cg_bi_store_int_to_ptr(g, from, ref->lv.type);
-        emit8(g, 0x83);
-        emit8(g, 0xC4);
-        emit8(g, 4);                /* drop destination slot */
-        return;
-    }
     if (cg_i64_type(from)) {
         emit8(g, 0x52);             /* push edx */
         emit_push_eax(g);
@@ -2861,43 +2829,6 @@ void cg_lv_store_int(CgGen *g, const CgLvRef *ref, Type *from)
         emit_pop_eax(g);
     }
     cg_store_ecx(g, from);
-}
-
-void cg_lv_load_fp(CgGen *g, const CgLvRef *ref, Type *as)
-{
-    cg_lv_addr(g, ref);
-    if (ref->lv.member) {
-        cg_bf_read_unit(g, ref->lv.member);
-        cg_fp_convert(g, as, ref->lv.member->type);
-    } else if (ref->lv.type && cc_bitint_wide(ref->lv.type)) {
-        cg_bi_load_addr_to_fp(g, ref->lv.type, as);
-    } else {
-        cg_fp_load_eax(g, ref->lv.type);
-        if (as)
-            cg_fp_convert(g, as, ref->lv.type);
-    }
-}
-
-void cg_lv_store_fp(CgGen *g, const CgLvRef *ref, Type *from)
-{
-    if (ref->lv.member) {
-        cg_fp_convert(g, ref->lv.member->type, from);
-        cg_lv_store_int(g, ref, ref->lv.member->type);
-        return;
-    }
-    if (ref->lv.type && cc_bitint_wide(ref->lv.type)) {
-        cg_lv_addr(g, ref);
-        emit_push_eax(g);           /* [esp] = destination */
-        cg_bi_store_fp_to_ptr(g, ref->lv.type);
-        emit8(g, 0x83);
-        emit8(g, 0xC4);
-        emit8(g, 4);                /* drop destination slot */
-        return;
-    }
-    cg_fp_convert(g, ref->lv.type, from);
-    cg_lv_addr(g, ref);
-    emit_mov_ecx_eax(g);
-    cg_fp_store_keep_ecx(g, ref->lv.type);
 }
 
 void cg_gen_bf_load(CgGen *g, Node *n)
