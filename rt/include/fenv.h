@@ -20,6 +20,11 @@
 #ifndef MINICC_RT_FENV_H
 #define MINICC_RT_FENV_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_FENV_H__ 202311L
 
 typedef unsigned short fexcept_t;
@@ -62,5 +67,9 @@ int fegetmode(femode_t *modep);
 int fesetmode(const femode_t *modep);
 
 int __rt_flt_rounds(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_FENV_H */

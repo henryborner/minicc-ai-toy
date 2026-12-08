@@ -4,6 +4,11 @@
 #ifndef MINICC_RT_STRING_H
 #define MINICC_RT_STRING_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_STRING_H__ 202311L
 
 #include <stddef.h>
@@ -70,6 +75,10 @@ void *memset_explicit(void *dst, int c, size_t n);
     _Generic((1 ? (haystack) : (void *)1), \
         const void *: (const char *)strstr((haystack), (needle)), \
         default: (char *)strstr((haystack), (needle)))
+#endif
+
+#ifdef __cplusplus
+}
 #endif
 
 #endif /* MINICC_RT_STRING_H */

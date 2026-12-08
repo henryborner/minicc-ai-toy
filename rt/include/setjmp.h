@@ -7,6 +7,11 @@
 #ifndef MINICC_RT_SETJMP_H
 #define MINICC_RT_SETJMP_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_SETJMP_H__ 202311L
 
 #ifndef NULL
@@ -17,5 +22,9 @@ typedef unsigned int jmp_buf[6];
 
 int setjmp(jmp_buf env);
 void longjmp(jmp_buf env, int val);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_SETJMP_H */

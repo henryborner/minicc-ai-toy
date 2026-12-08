@@ -6,6 +6,11 @@
 #ifndef MINIOS_RT_MINIOS_H
 #define MINIOS_RT_MINIOS_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #include <stdint.h>
 
 #define MINIOS_SDK_VERSION 1
@@ -443,6 +448,10 @@ static inline int minios_audio_ctl(uint32_t cmd, uint32_t val) {
                          : "a"(28u), "b"(6u), "c"(cmd), "d"(val)
                          : "memory", "cc");
     return (int)ret;
+}
+#endif
+
+#ifdef __cplusplus
 }
 #endif
 

@@ -8,6 +8,11 @@
 #ifndef MINICC_RT_MATH_H
 #define MINICC_RT_MATH_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_MATH_H__ 202311L
 
 #ifndef NULL
@@ -212,5 +217,9 @@ static inline long long llrintl(long double x) { return llrint((double)x); }
 static inline long lroundl(long double x) { return lround((double)x); }
 static inline long long llroundl(long double x) { return llround((double)x); }
 static inline long double scalbnl(long double x, int e) { return (long double)scalbn((double)x, e); }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_MATH_H */

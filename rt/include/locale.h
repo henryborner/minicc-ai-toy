@@ -9,6 +9,11 @@
 #ifndef MINICC_RT_LOCALE_H
 #define MINICC_RT_LOCALE_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_LOCALE_H__ 202311L
 
 #ifndef NULL
@@ -51,5 +56,9 @@ struct lconv {
 
 char *setlocale(int category, const char *locale);
 struct lconv *localeconv(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_LOCALE_H */

@@ -4,6 +4,11 @@
 #ifndef MINICC_RT_ERRNO_H
 #define MINICC_RT_ERRNO_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 /* Allocation-free errno: every use maps to a function call so MiniCC can
  * resolve the external symbol like any other runtime function. */
 int *__rt_errno_location(void);
@@ -41,5 +46,9 @@ int *__rt_errno_location(void);
 #define ERANGE  34
 #define ENOSYS  38
 #define EILSEQ  84
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_ERRNO_H */

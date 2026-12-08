@@ -8,6 +8,11 @@
 #ifndef MINICC_RT_TIME_H
 #define MINICC_RT_TIME_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_TIME_H__ 202311L
 
 #include <stddef.h>
@@ -60,5 +65,9 @@ size_t strftime(char *dst, size_t max, const char *fmt, const struct tm *tm);
 
 char *asctime(const struct tm *tm);
 char *ctime(const time_t *timer);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_TIME_H */

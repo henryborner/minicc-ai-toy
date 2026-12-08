@@ -8,8 +8,11 @@
 
 typedef __SIZE_TYPE__ size_t;
 typedef __PTRDIFF_TYPE__ ptrdiff_t;
-/* i386 MiniCC data model: wchar_t is a 4-byte signed UTF-32 code unit. */
+#ifndef __cplusplus
+/* i386 MiniCC data model: wchar_t is a 4-byte signed UTF-32 code unit.
+ * C++ has a built-in wchar_t; redefining it is an error. */
 typedef int wchar_t;
+#endif
 
 /* ISO C23 7.21.1: the most restrictive fundamental alignment type. */
 typedef union {

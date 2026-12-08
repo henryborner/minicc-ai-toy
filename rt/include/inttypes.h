@@ -10,6 +10,11 @@
 #ifndef MINICC_RT_INTTYPES_H
 #define MINICC_RT_INTTYPES_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_INTTYPES_H__ 202311L
 
 #include <stdint.h>
@@ -248,5 +253,9 @@ uintmax_t strtoumax(const char *nptr, char **endptr, int base);
 #define SCNuPTR "u"
 #define SCNxPTR "x"
 #define SCNbPTR "b"
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_INTTYPES_H */

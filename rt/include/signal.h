@@ -8,6 +8,11 @@
 #ifndef MINICC_RT_SIGNAL_H
 #define MINICC_RT_SIGNAL_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 typedef volatile int sig_atomic_t;
 
 #define SIG_DFL ((void (*)(int))0)
@@ -23,5 +28,9 @@ typedef volatile int sig_atomic_t;
 
 void (*signal(int sig, void (*func)(int)))(int);
 int raise(int sig);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_SIGNAL_H */

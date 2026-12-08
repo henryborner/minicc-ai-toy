@@ -9,6 +9,11 @@
 #ifndef MINICC_RT_WCTYPE_H
 #define MINICC_RT_WCTYPE_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_WCTYPE_H__ 202311L
 
 #ifndef __MINICC_WINT_T_DEFINED
@@ -44,5 +49,9 @@ wint_t towupper(wint_t wc);
 
 wctrans_t wctrans(const char *name);
 wint_t towctrans(wint_t wc, wctrans_t desc);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_WCTYPE_H */

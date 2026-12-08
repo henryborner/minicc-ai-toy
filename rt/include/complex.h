@@ -9,6 +9,11 @@
 #ifndef MINICC_RT_COMPLEX_H
 #define MINICC_RT_COMPLEX_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_COMPLEX_H__ 202311L
 
 #include <math.h>
@@ -107,5 +112,9 @@ static inline long double _Complex catanl(long double _Complex z) { return (long
 static inline long double _Complex casinhl(long double _Complex z) { return (long double _Complex)casinh((double _Complex)z); }
 static inline long double _Complex cacoshl(long double _Complex z) { return (long double _Complex)cacosh((double _Complex)z); }
 static inline long double _Complex catanhl(long double _Complex z) { return (long double _Complex)catanh((double _Complex)z); }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_COMPLEX_H */

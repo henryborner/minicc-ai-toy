@@ -8,6 +8,11 @@
 #ifndef MINICC_RT_WCHAR_H
 #define MINICC_RT_WCHAR_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_WCHAR_H__ 202311L
 
 #include <stddef.h>
@@ -60,5 +65,9 @@ wchar_t *wmemmove(wchar_t *dst, const wchar_t *src, size_t n);
 wchar_t *wmemset(wchar_t *dst, wchar_t c, size_t n);
 int wmemcmp(const wchar_t *a, const wchar_t *b, size_t n);
 wchar_t *wmemchr(const wchar_t *s, wchar_t c, size_t n);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_WCHAR_H */

@@ -4,6 +4,11 @@
 #ifndef MINICC_RT_STDLIB_H
 #define MINICC_RT_STDLIB_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_STDLIB_H__ 202311L
 
 #include <stddef.h>
@@ -113,6 +118,10 @@ size_t wcstombs(char *dst, const wchar_t *src, size_t n);
         const void *: (const void *)bsearch((key), (base), (nmemb), (size), \
                                             (compar)), \
         default: bsearch((key), (base), (nmemb), (size), (compar)))
+#endif
+
+#ifdef __cplusplus
+}
 #endif
 
 #endif /* MINICC_RT_STDLIB_H */

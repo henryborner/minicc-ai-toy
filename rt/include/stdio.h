@@ -8,6 +8,11 @@
 #ifndef MINICC_RT_STDIO_H
 #define MINICC_RT_STDIO_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define __STDC_VERSION_STDIO_H__ 202311L
 
 #include <stddef.h>
@@ -95,5 +100,9 @@ void setbuf(FILE *fp, char *buf);
 void perror(const char *s);
 int remove(const char *path);
 int rename(const char *oldpath, const char *newpath);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_STDIO_H */

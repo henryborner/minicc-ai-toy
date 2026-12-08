@@ -7,6 +7,11 @@
 #ifndef MINICC_RT_FCNTL_H
 #define MINICC_RT_FCNTL_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+
 #define O_RDONLY 0
 #define O_WRONLY 4
 #define O_RDWR   4
@@ -16,5 +21,9 @@
 #define O_APPEND 8
 
 int open(const char *path, int flags, ...);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MINICC_RT_FCNTL_H */
