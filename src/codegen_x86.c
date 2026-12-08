@@ -1586,8 +1586,8 @@ static void cg_gen_discard(CgGen *g, Node *n)
 {
     if (!n)
         return;
-    if (cg_direct_rmw(g, n, 0))
-        return;
+    /* Always go through the unified assignment path; cg_direct_rmw remains an
+     * optimization inside cg_gen_assign, not a separate ND_ASSIGN entry. */
     cg_gen_expr(g, n);
     cg_fp_discard(g, n->type);
 }
