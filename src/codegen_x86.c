@@ -1962,10 +1962,6 @@ static void cg_gen_assign(CgGen *g, Node *n)
         cg_gen_bf_assign32(g, n);
         return;
     }
-    if (cg_fp_type(lt)) {
-        cg_fp_gen_assign(g, n);
-        return;
-    }
     if (n->op == OP_ASSIGN) {
         if (type_is_aggregate(lt)) {
             cg_struct_assign(g, n);
@@ -2260,13 +2256,20 @@ static void cg_gen_fp_ref(CgGen *g, Node *n)
     if (!ref.addr_off)
         return;
     if (n->op == OP_ASSIGN) {
-        cg_gen_expr(g, n->rhs);
-        cg_fp_convert(g, lt, n->rhs ? n->rhs->type : NULL);
+        if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+            cg_bi_to_scalar(g, n->rhs, lt);
+        } else {
+            cg_gen_expr(g, n->rhs);
+            cg_fp_convert(g, lt, n->rhs ? n->rhs->type : NULL);
+        }
         cg_lv_store_fp(g, &ref, lt);
         return;
     }
     {
-        Type *ct = n->cast_ty ? n->cast_ty : lt;
+        Type *ct = (n->cast_ty && cg_fp_type(n->cast_ty))
+                       ? n->cast_ty
+                       : ((lt->kind == TY_FLOAT) ? g->cc->ty_float
+                                                 : g->cc->ty_double);
         int is_f32 = (ct->kind == TY_FLOAT);
         cg_lv_load_fp(g, &ref, ct);
         emit8(g, 0x83);
@@ -2275,8 +2278,12 @@ static void cg_gen_fp_ref(CgGen *g, Node *n)
         emit8(g, is_f32 ? 0xD9 : 0xDD);
         emit8(g, 0x1C);
         emit8(g, 0x24);                 /* fstp dword/qword [esp] */
-        cg_gen_expr(g, n->rhs);
-        cg_fp_convert(g, ct, n->rhs ? n->rhs->type : NULL);
+        if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+            cg_bi_to_scalar(g, n->rhs, ct);
+        } else {
+            cg_gen_expr(g, n->rhs);
+            cg_fp_convert(g, ct, n->rhs ? n->rhs->type : NULL);
+        }
         emit8(g, is_f32 ? 0xD8 : 0xDC);
         if (n->op == OP_ADD_ASSIGN)      emit8(g, 0x04);
         else if (n->op == OP_SUB_ASSIGN) emit8(g, 0x2C);
@@ -2398,12 +2405,7 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
         return;
     }
     if (cg_fp_type(lt)) {
-        if (rt && !cc_bitint_wide(rt) && !cg_cx_type(rt) &&
-            !type_is_aggregate(rt)) {
-            cg_gen_fp_ref(g, n);
-            return;
-        }
-        cg_fp_gen_assign(g, n);
+        cg_gen_fp_ref(g, n);
         return;
     }
     if (!type_is_pointerish(lt) && !type_is_aggregate(lt) &&
