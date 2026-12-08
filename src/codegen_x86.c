@@ -1519,7 +1519,6 @@ static int cg_direct_rmw(CgGen *g, Node *n, int want_value)
     unsigned int sub;
     unsigned int v = 1;
     unsigned int scale = 1;
-    int noop = 0;
 
     if (!n || g->out->opt_level <= 0)
         return 0;
@@ -1561,7 +1560,6 @@ static int cg_direct_rmw(CgGen *g, Node *n, int want_value)
         }
         if (cg_fold_i32(n->rhs, &v)) {
             v *= scale;
-            noop = (v == 0 && sub != 4);        /* x += 0, x ^= 0, ... */
         } else if (cg_pure_rhs(n->rhs)) {
             cg_gen_expr(g, n->rhs);
             if (scale > 1)
@@ -1577,8 +1575,7 @@ static int cg_direct_rmw(CgGen *g, Node *n, int want_value)
     }
     if (post && want_value)
         emit_mov_eax_ebp_disp(g, off);
-    if (!noop)
-        cg_alu_imm(g, sub, 1, off, v);
+    cg_alu_imm(g, sub, 1, off, v);
     if (!post && want_value)
         emit_mov_eax_ebp_disp(g, off);
     return 1;
