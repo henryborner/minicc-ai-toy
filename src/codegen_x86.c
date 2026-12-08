@@ -2322,8 +2322,7 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
             cg_gen_bf_i64_fp_ref(g, n);
             return;
         }
-        if (n->op != OP_SHL_ASSIGN && n->op != OP_SHR_ASSIGN &&
-            rt && !cg_i64_type(rt) && !cc_bitint_wide(rt) &&
+        if (rt && !cg_i64_type(rt) && !cc_bitint_wide(rt) &&
             !cg_fp_type(rt) && !cg_cx_type(rt) &&
             (n->op == OP_ASSIGN ||
              (n->cast_ty && !cg_i64_type(n->cast_ty) &&
@@ -2365,7 +2364,6 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
         lt->size == 4 &&
         rt && !cg_i64_type(rt) && !cc_bitint_wide(rt) &&
         !cg_fp_type(rt) && !cg_cx_type(rt) && !type_is_aggregate(rt) &&
-        n->op != OP_SHL_ASSIGN && n->op != OP_SHR_ASSIGN &&
         (!n->cast_ty ||
          (!cg_i64_type(n->cast_ty) && !cc_bitint_wide(n->cast_ty) &&
           !cg_fp_type(n->cast_ty) && !cg_cx_type(n->cast_ty)))) {
