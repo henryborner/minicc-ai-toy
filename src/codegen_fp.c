@@ -1813,27 +1813,19 @@ void cg_cx_gen_bi_assign(CgGen *g, Node *n)
 
 void cg_cx_gen_bf_assign(CgGen *g, Node *n)
 {
-    Member *m = n->lhs->member;
-    Type *lt = m->type;
+    CgLvRef ref;
+    Type *lt = n->lhs->member->type;
 
+    cg_lv_ref_init(g, &ref, n);
+    if (!ref.addr_off)
+        return;
     if (n->op == OP_ASSIGN) {
-        cg_gen_addr(g, n->lhs);
-        emit_push_eax(g);
         cg_cx_to_scalar(g, n->rhs, lt);
-        cg_bf_extend_value(g, m);
-        emit8(g, 0x59);             /* pop ecx (unit address) */
-        cg_bf_store_unit(g, m);
+        cg_lv_store_int(g, &ref, lt);
         return;
     }
 
-    /* Compound: keep the unit address on the stack, read the old member
-     * value through the bit-field unit, compute in double, store back. */
-    cg_gen_addr(g, n->lhs);
-    emit_push_eax(g);
-    emit8(g, 0x8B);
-    emit8(g, 0x04);
-    emit8(g, 0x24);                 /* mov eax, [esp] */
-    cg_bf_read_unit(g, m);
+    cg_lv_load_int(g, &ref, lt);
     fp_int_to_fp(g, lt);
     fp_sub_esp(g, 8);
     fp_fstp_qword_esp(g, 0);
@@ -1854,14 +1846,7 @@ void cg_cx_gen_bf_assign(CgGen *g, Node *n)
     fp_add_esp(g, 8);
     cg_fp_convert(g, lt, g->cc->ty_double);
     cg_bitint_norm(g, lt);
-    cg_bf_extend_value(g, m);
-    emit8(g, 0x8B);
-    emit8(g, 0x0C);
-    emit8(g, 0x24);                 /* mov ecx, [esp] (unit address) */
-    emit8(g, 0x83);
-    emit8(g, 0xC4);
-    emit8(g, 0x04);                 /* add esp, 4 */
-    cg_bf_store_unit(g, m);
+    cg_lv_store_int(g, &ref, lt);
 }
 
 void cg_cx_gen_expr(CgGen *g, Node *n)
