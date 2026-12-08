@@ -2278,12 +2278,21 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
         return;
     }
     if (!type_is_pointerish(lt) && !type_is_aggregate(lt) &&
+        lt->size == 4 &&
         rt && !cg_i64_type(rt) && !cc_bitint_wide(rt) &&
         !cg_fp_type(rt) && !cg_cx_type(rt) && !type_is_aggregate(rt) &&
         n->op != OP_SHL_ASSIGN && n->op != OP_SHR_ASSIGN &&
         (!n->cast_ty ||
          (!cg_i64_type(n->cast_ty) && !cc_bitint_wide(n->cast_ty) &&
           !cg_fp_type(n->cast_ty) && !cg_cx_type(n->cast_ty)))) {
+        int doff;
+        Type *dt;
+        /* Keep the -O1 direct-local/direct-rmw fast paths: they are optimized
+         * instruction forms, not a separate assignment semantics. */
+        if (cg_direct_local(n->lhs, &doff, &dt)) {
+            cg_gen_assign(g, n);
+            return;
+        }
         cg_gen_scalar_ref(g, n);
         return;
     }
