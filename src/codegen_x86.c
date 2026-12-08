@@ -1942,26 +1942,9 @@ static void cg_gen_assign(CgGen *g, Node *n)
 {
     Type *lt = n->lhs ? n->lhs->type : NULL;
 
-    if (cg_cx_type(lt) ||
-        (n->rhs && n->rhs->type && cg_cx_type(n->rhs->type))) {
-        if (cg_bf_lvalue(n->lhs))
-            cg_cx_gen_bf_assign(g, n);
-        else if (lt && cc_bitint_wide(lt))
-            cg_cx_gen_bi_assign(g, n);
-        else
-            cg_cx_gen_assign(g, n);
-        return;
-    }
-    if (cc_bitint_wide(lt)) {
-        /* Legacy direct callers only; unified routes wide LHS here.  Do not
-         * call cg_bi_gen_expr (it would re-enter the unified facade). */
-        bi_gen_assign(g, n);
-        return;
-    }
-    if (cg_bf_lvalue(n->lhs)) {
-        cg_gen_bf_assign32(g, n);
-        return;
-    }
+    /* Complex, wide _BitInt and bit-field assignments are routed by
+     * cg_gen_assign_unified before this residual scalar/pointer/aggregate
+     * helper is reached. */
     if (n->op == OP_ASSIGN) {
         if (type_is_aggregate(lt)) {
             cg_struct_assign(g, n);
