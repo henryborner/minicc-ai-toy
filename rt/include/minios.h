@@ -26,6 +26,7 @@
 #define MINIOS_CANVAS_FIXED_SIZE    1u
 #define MINIOS_CANVAS_CLOSE_CONFIRM 2u
 #define MINIOS_CANVAS_DESKTOP       4u
+#define MINIOS_CANVAS_FULLSCREEN    8u
 
 /* ---- minios_canvas_capture() flags ---- */
 #define MINIOS_CAPTURE_KEYBOARD 1

@@ -1843,6 +1843,7 @@ static const char hdr_minios[] =
 "#define MINIOS_CANVAS_FIXED_SIZE    1u\n"
 "#define MINIOS_CANVAS_CLOSE_CONFIRM 2u\n"
 "#define MINIOS_CANVAS_DESKTOP       4u\n"
+"#define MINIOS_CANVAS_FULLSCREEN    8u\n"
 "\n"
 "/* ---- minios_canvas_capture() flags ---- */\n"
 "#define MINIOS_CAPTURE_KEYBOARD 1\n"
