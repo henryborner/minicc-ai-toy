@@ -1947,7 +1947,12 @@ static void cg_gen_assign(CgGen *g, Node *n)
 
     if (cg_cx_type(lt) ||
         (n->rhs && n->rhs->type && cg_cx_type(n->rhs->type))) {
-        cg_cx_gen_assign(g, n);
+        if (cg_bf_lvalue(n->lhs))
+            cg_cx_gen_bf_assign(g, n);
+        else if (lt && cc_bitint_wide(lt))
+            cg_cx_gen_bi_assign(g, n);
+        else
+            cg_cx_gen_assign(g, n);
         return;
     }
     if (cc_bitint_wide(lt)) {
@@ -2663,6 +2668,73 @@ void cg_gen_bf_load(CgGen *g, Node *n)
     cg_bf_read_unit(g, n->member);
 }
 
+/* 32-bit-path bit-field with a floating-point RHS: mirror the integer-object
+ * path in cg_gen_assign (compute in the RHS float/double type, then convert
+ * back to the member type and mask into the storage unit). */
+static void cg_gen_bf_fp_assign32(CgGen *g, Node *n, Member *m)
+{
+    int is_f32 = (n->rhs->type->kind == TY_FLOAT);
+    Type *ft = is_f32 ? g->cc->ty_float : g->cc->ty_double;
+
+    if (n->op == OP_ASSIGN) {
+        cg_gen_addr(g, n->lhs);
+        if (n->assign_off)
+            emit_mov_ebp_disp_eax(g, n->assign_off);
+        else
+            emit_push_eax(g);
+        cg_gen_expr(g, n->rhs);
+        cg_fp_convert(g, m->type, n->rhs->type);
+        if (n->assign_off)
+            emit_mov_ecx_ebp_disp(g, n->assign_off);
+        else
+            emit_pop_ecx(g);
+        cg_bf_store_unit(g, m);
+        return;
+    }
+
+    {
+        Op bop = compound_base_op(n->op);
+
+        if (bop != OP_ADD && bop != OP_SUB && bop != OP_MUL && bop != OP_DIV) {
+            cg_err(g, n, "unsupported bit-field compound assignment");
+            emit_xor_eax_eax(g);
+            return;
+        }
+        cg_gen_addr(g, n->lhs);
+        emit_push_eax(g);               /* [esp] = unit address */
+        emit8(g, 0x8B);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                 /* mov eax, [esp] */
+        cg_bf_read_unit(g, m);          /* old value in EAX (or EDX:EAX) */
+        cg_fp_convert(g, ft, m->type);  /* old -> ST(0) */
+        emit8(g, 0x83); emit8(g, 0xEC); emit8(g, 0x08);
+        if (is_f32) {
+            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
+        } else {
+            emit8(g, 0xDD); emit8(g, 0x1C); emit8(g, 0x24); /* fstp qword [esp] */
+        }
+        cg_gen_expr(g, n->rhs);
+        cg_fp_convert(g, ft, n->rhs->type);
+        emit8(g, is_f32 ? 0xD8 : 0xDC);
+        if (bop == OP_ADD)      emit8(g, 0x04); /* fadd [esp] */
+        else if (bop == OP_SUB) emit8(g, 0x2C); /* fsubr [esp] */
+        else if (bop == OP_MUL) emit8(g, 0x0C); /* fmul [esp] */
+        else                    emit8(g, 0x3C); /* fdivr [esp] */
+        emit8(g, 0x24);
+        if (is_f32) {
+            emit8(g, 0xD9); emit8(g, 0x1C); emit8(g, 0x24); /* fstp dword [esp] */
+            emit8(g, 0xD9); emit8(g, 0x04); emit8(g, 0x24); /* fld dword [esp] */
+        }
+        emit8(g, 0x83); emit8(g, 0xC4); emit8(g, 0x08); /* add esp, 8 */
+        cg_fp_convert(g, m->type, ft);
+        emit8(g, 0x8B);
+        emit8(g, 0x0C);
+        emit8(g, 0x24);                 /* mov ecx, [esp] (unit address) */
+        emit8(g, 0x83); emit8(g, 0xC4); emit8(g, 0x04);
+        cg_bf_store_unit(g, m);
+    }
+}
+
 /* Read-modify-write forms for the 32-bit path (unit bytes <= 4). */
 static void cg_gen_bf_assign32(CgGen *g, Node *n)
 {
@@ -2672,6 +2744,10 @@ static void cg_gen_bf_assign32(CgGen *g, Node *n)
         n->cast_ty && cc_bitint_wide(n->cast_ty) &&
         n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
         cg_bi_gen_bf_narrow_assign(g, n);
+        return;
+    }
+    if (n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
+        cg_gen_bf_fp_assign32(g, n, m);
         return;
     }
     if (n->op == OP_ASSIGN) {
@@ -3114,7 +3190,14 @@ void cg_gen_expr(CgGen *g, Node *n)
     if (n->kind == ND_ASSIGN &&
         (cg_cx_type(n->lhs ? n->lhs->type : NULL) ||
          cg_cx_type(n->rhs ? n->rhs->type : NULL))) {
-        cg_cx_gen_assign(g, n);
+        Type *lt = n->lhs ? n->lhs->type : NULL;
+
+        if (cg_bf_lvalue(n->lhs))
+            cg_cx_gen_bf_assign(g, n);
+        else if (lt && cc_bitint_wide(lt))
+            cg_cx_gen_bi_assign(g, n);
+        else
+            cg_cx_gen_assign(g, n);
         return;
     }
     /* A cast is routed through the floating-point backend whenever either

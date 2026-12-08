@@ -178,6 +178,8 @@ void cg_cx_eval_to(CgGen *g, Node *n, Type *target, int off);
 void cg_cx_eval_to_ptr(CgGen *g, Node *n, Type *target);
 void cg_cx_to_scalar(CgGen *g, Node *n, Type *target);
 void cg_cx_gen_assign(CgGen *g, Node *n);
+/* Complex RHS assigned/compound-assigned to a bit-field lvalue. */
+void cg_cx_gen_bf_assign(CgGen *g, Node *n);
 void cg_cx_gen_compare(CgGen *g, Node *n);
 
 /* C11 _Atomic operations (M8d), owned by codegen_atomic.c.  These helpers are
@@ -205,6 +207,12 @@ void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target);
 /* Convert a wide `n` to a narrow scalar target, leaving the value in
  * EAX (and EDX for a 64-bit target). */
 void cg_bi_to_scalar(CgGen *g, Node *n, Type *target);
+/* Load a wide value whose address is in EAX into an FP target. */
+void cg_bi_load_addr_to_fp(CgGen *g, Type *src, Type *target);
+/* Store ST(0) to the wide destination pointer at [esp]; leaves it in EAX. */
+void cg_bi_store_fp_to_ptr(CgGen *g, Type *target);
+/* Complex RHS assigned/compound-assigned to a wide _BitInt lvalue. */
+void cg_cx_gen_bi_assign(CgGen *g, Node *n);
 /* Narrow integer LHS combined with a wide _BitInt(>64) RHS: perform `/=` or
  * `%=` in the wide common type and store the truncated result back. */
 void cg_bi_gen_narrow_assign(CgGen *g, Node *n);

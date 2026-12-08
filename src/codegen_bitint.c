@@ -264,6 +264,30 @@ void cg_bi_to_scalar(CgGen *g, Node *n, Type *target)
         cg_convert_to(g, target, g->cc->ty_llong);
 }
 
+void cg_bi_load_addr_to_fp(CgGen *g, Type *src, Type *target)
+{
+    emit8(g, 0x89);
+    emit8(g, 0xC1);                     /* mov ecx, eax (address) */
+    bi_ecx_to_fp(g, src, target);
+}
+
+void cg_bi_store_fp_to_ptr(CgGen *g, Type *target)
+{
+    /* [esp] = destination; ST(0) = value */
+    b_sub_esp(g, 8);
+    emit8(g, 0xDD);
+    emit8(g, 0x1C);
+    emit8(g, 0x24);                     /* fstp qword [esp] -> lo, hi */
+    b_push_imm(g, target->is_unsigned ? 1 : 0);
+    b_push_imm(g, target->bitint_width);
+    b_push_esp(g, 16);                  /* destination pointer */
+    b_call_rt(g, "__bi_from_f64", NULL);
+    b_add_esp(g, 20);
+    emit8(g, 0x8B);
+    emit8(g, 0x04);
+    emit8(g, 0x24);                     /* mov eax, [esp] (destination) */
+}
+
 /* Store `n` converted to `target` through the destination pointer on the
  * stack.  Leaves the destination address in EAX. */
 void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
@@ -560,6 +584,11 @@ static void bi_gen_assign(CgGen *g, Node *n)
         emit_push_eax(g);
         cg_bi_eval_to_ptr(g, n->rhs, lt);
         b_add_esp(g, 4);
+        return;
+    }
+
+    if (n->rhs && n->rhs->type && cg_cx_type(n->rhs->type)) {
+        cg_cx_gen_bi_assign(g, n);
         return;
     }
 
