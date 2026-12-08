@@ -1956,8 +1956,9 @@ static void cg_gen_assign(CgGen *g, Node *n)
         return;
     }
     if (cc_bitint_wide(lt)) {
-        /* Handled by the address-valued wide path. */
-        cg_bi_gen_expr(g, n);
+        /* Legacy direct callers only; unified routes wide LHS here.  Do not
+         * call cg_bi_gen_expr (it would re-enter the unified facade). */
+        bi_gen_assign(g, n);
         return;
     }
     if (cg_bf_lvalue(n->lhs)) {
@@ -2144,6 +2145,56 @@ static void cg_gen_assign(CgGen *g, Node *n)
         emit_mov_ecx_edx(g);
         cg_store_ecx(g, lt);
     }
+}
+
+/* Phase 1 assignment facade.  This is the single non-atomic ND_ASSIGN entry;
+ * it routes to the existing implementations without changing their behavior.
+ * The routing order mirrors the old cg_gen_expr hijack order:
+ *   wide LHS -> complex LHS -> complex RHS -> bitfield -> i64 -> FP -> scalar. */
+void cg_gen_assign_unified(CgGen *g, Node *n)
+{
+    Type *lt = n->lhs ? n->lhs->type : NULL;
+    Type *rt = n->rhs ? n->rhs->type : NULL;
+
+    if (!lt) {
+        cg_err(g, n, "assignment without a left-hand type");
+        return;
+    }
+    if (cg_atomic_lvalue(n->lhs)) {
+        cg_gen_atomic_assign(g, n);
+        return;
+    }
+    if (cc_bitint_wide(lt)) {
+        bi_gen_assign(g, n);
+        return;
+    }
+    if (cg_cx_type(lt)) {
+        cg_cx_gen_assign(g, n);
+        return;
+    }
+    if (rt && cg_cx_type(rt)) {
+        if (cg_bf_lvalue(n->lhs))
+            cg_cx_gen_bf_assign(g, n);
+        else
+            cg_cx_gen_assign(g, n);
+        return;
+    }
+    if (cg_bf_lvalue(n->lhs)) {
+        if (cg_i64_type(lt))
+            i64_gen_bf_assign(g, n);
+        else
+            cg_gen_bf_assign32(g, n);
+        return;
+    }
+    if (cg_i64_type(lt)) {
+        i64_gen_assign(g, n);
+        return;
+    }
+    if (cg_fp_type(lt)) {
+        cg_fp_gen_assign(g, n);
+        return;
+    }
+    cg_gen_assign(g, n);
 }
 
 static Type *cg_call_func_type(Node *callee)
@@ -3161,6 +3212,12 @@ void cg_gen_expr(CgGen *g, Node *n)
         cg_gen_atomic_load(g, n);
         return;
     }
+    /* Phase 1: every non-atomic assignment enters the unified facade before
+     * the wide/complex/FP/i64 type hijacks. */
+    if (n->kind == ND_ASSIGN) {
+        cg_gen_assign_unified(g, n);
+        return;
+    }
     /* Wide `_BitInt` values are address-valued (M10c). */
     if (n->type && cc_bitint_wide(n->type)) {
         cg_bi_gen_expr(g, n);
@@ -3187,19 +3244,6 @@ void cg_gen_expr(CgGen *g, Node *n)
     }
     if (cg_cx_type(n->type)) {
         cg_cx_gen_expr(g, n);
-        return;
-    }
-    if (n->kind == ND_ASSIGN &&
-        (cg_cx_type(n->lhs ? n->lhs->type : NULL) ||
-         cg_cx_type(n->rhs ? n->rhs->type : NULL))) {
-        Type *lt = n->lhs ? n->lhs->type : NULL;
-
-        if (cg_bf_lvalue(n->lhs))
-            cg_cx_gen_bf_assign(g, n);
-        else if (lt && cc_bitint_wide(lt))
-            cg_cx_gen_bi_assign(g, n);
-        else
-            cg_cx_gen_assign(g, n);
         return;
     }
     /* A cast is routed through the floating-point backend whenever either
@@ -3323,7 +3367,7 @@ void cg_gen_expr(CgGen *g, Node *n)
         return;
 
     case ND_ASSIGN:
-        cg_gen_assign(g, n);
+        cg_gen_assign_unified(g, n);
         return;
 
     case ND_BIN:

@@ -575,7 +575,7 @@ static void bi_dst_eax(CgGen *g, Node *n)
         b_add_esp(g, 4);
 }
 
-static void bi_gen_assign(CgGen *g, Node *n)
+void bi_gen_assign(CgGen *g, Node *n)
 {
     Type *lt = n->lhs->type;
 
@@ -1117,7 +1117,7 @@ void cg_bi_gen_expr(CgGen *g, Node *n)
         bi_gen_bin(g, n);
         return;
     case ND_ASSIGN:
-        bi_gen_assign(g, n);
+        cg_gen_assign_unified(g, n);
         return;
     case ND_COND: {
         int else_lab = cg_new_label(g);

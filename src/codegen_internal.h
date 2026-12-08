@@ -104,6 +104,12 @@ void cg_add_fix(CgGen *g, int patch_sec, int patch_off, int kind,
 
 /* Core 32-bit generator entry points shared with codegen_i64.c / fp. */
 void cg_gen_expr(CgGen *g, Node *n);
+/* Phase 1 assignment facade: the single non-atomic ND_ASSIGN entry. */
+void cg_gen_assign_unified(CgGen *g, Node *n);
+/* Legacy assign implementations called by the facade (Phase 1 only). */
+void i64_gen_assign(CgGen *g, Node *n);
+void i64_gen_bf_assign(CgGen *g, Node *n);
+void bi_gen_assign(CgGen *g, Node *n);
 void cg_gen_addr(CgGen *g, Node *n);
 void cg_gen_call(CgGen *g, Node *n);
 void cg_load(CgGen *g, Type *t);

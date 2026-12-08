@@ -538,7 +538,7 @@ static void i64_gen_bf_incdec(CgGen *g, Node *n)
     }
 }
 
-static void i64_gen_bf_assign(CgGen *g, Node *n)
+void i64_gen_bf_assign(CgGen *g, Node *n)
 {
     Member *m = n->lhs->member;
 
@@ -618,7 +618,7 @@ static void i64_gen_bf_assign(CgGen *g, Node *n)
     }
 }
 
-static void i64_gen_assign(CgGen *g, Node *n)
+void i64_gen_assign(CgGen *g, Node *n)
 {
     if (cg_bf_lvalue(n->lhs)) {
         i64_gen_bf_assign(g, n);
@@ -877,7 +877,7 @@ static void i64_gen_expr_raw(CgGen *g, Node *n)
         return;
 
     case ND_ASSIGN:
-        i64_gen_assign(g, n);
+        cg_gen_assign_unified(g, n);
         return;
 
     case ND_COND: {

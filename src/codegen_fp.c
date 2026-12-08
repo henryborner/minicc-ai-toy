@@ -887,7 +887,7 @@ void cg_fp_gen_expr(CgGen *g, Node *n)
         return;
 
     case ND_ASSIGN:
-        cg_fp_gen_assign(g, n);
+        cg_gen_assign_unified(g, n);
         return;
 
     case ND_COND: {
@@ -1889,7 +1889,7 @@ void cg_cx_gen_expr(CgGen *g, Node *n)
         return;
 
     case ND_ASSIGN:
-        cg_cx_gen_assign(g, n);
+        cg_gen_assign_unified(g, n);
         return;
 
     case ND_COND:
