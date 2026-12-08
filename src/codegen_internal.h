@@ -133,6 +133,8 @@ void cg_gen_assign_unified(CgGen *g, Node *n);
 void i64_gen_assign(CgGen *g, Node *n);
 void i64_gen_bf_assign(CgGen *g, Node *n);
 void bi_gen_assign(CgGen *g, Node *n);
+/* Wide-common /=, %= for a narrow scalar/bit-field LHS. */
+void cg_gen_wide_divmod_ref(CgGen *g, Node *n);
 void cg_gen_addr(CgGen *g, Node *n);
 void cg_gen_call(CgGen *g, Node *n);
 void cg_load(CgGen *g, Type *t);
@@ -246,11 +248,6 @@ void cg_bi_load_addr_to_fp(CgGen *g, Type *src, Type *target);
 void cg_bi_store_fp_to_ptr(CgGen *g, Type *target);
 /* Complex RHS assigned/compound-assigned to a wide _BitInt lvalue. */
 void cg_cx_gen_bi_assign(CgGen *g, Node *n);
-/* Narrow integer LHS combined with a wide _BitInt(>64) RHS: perform `/=` or
- * `%=` in the wide common type and store the truncated result back. */
-void cg_bi_gen_narrow_assign(CgGen *g, Node *n);
-/* Same, for a bit-field lvalue (read/store through the bit-field unit). */
-void cg_bi_gen_bf_narrow_assign(CgGen *g, Node *n);
 void cg_bi_push_arg(CgGen *g, Node *arg, Type *ty);
 
 #endif /* MINICC_CODEGEN_INTERNAL_H */

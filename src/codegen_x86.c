@@ -1965,14 +1965,6 @@ static void cg_gen_assign(CgGen *g, Node *n)
         cg_gen_bf_assign32(g, n);
         return;
     }
-    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
-        n->cast_ty && cc_bitint_wide(n->cast_ty) &&
-        n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
-        /* ISO C23 6.5.16.2: perform `/=` or `%=` in the wide common type
-         * instead of truncating the wide divisor to the LHS width. */
-        cg_bi_gen_narrow_assign(g, n);
-        return;
-    }
     if (cg_fp_type(lt)) {
         cg_fp_gen_assign(g, n);
         return;
@@ -2205,6 +2197,12 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
             cg_cx_gen_bf_assign(g, n);
         else
             cg_cx_gen_assign(g, n);
+        return;
+    }
+    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
+        n->cast_ty && n->cast_ty->kind == TY_BITINT &&
+        n->cast_ty->bitint_width > 64 && !cc_bitint_wide(lt)) {
+        cg_gen_wide_divmod_ref(g, n);
         return;
     }
     if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
@@ -2940,12 +2938,6 @@ static void cg_gen_bf_assign32(CgGen *g, Node *n)
 {
     Member *m = n->lhs->member;
 
-    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
-        n->cast_ty && cc_bitint_wide(n->cast_ty) &&
-        n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
-        cg_bi_gen_bf_narrow_assign(g, n);
-        return;
-    }
     if (n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
         cg_gen_bf_fp_assign32(g, n, m);
         return;

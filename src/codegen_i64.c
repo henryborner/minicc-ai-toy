@@ -542,12 +542,6 @@ void i64_gen_bf_assign(CgGen *g, Node *n)
 {
     Member *m = n->lhs->member;
 
-    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
-        n->cast_ty && cc_bitint_wide(n->cast_ty) &&
-        n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
-        cg_bi_gen_bf_narrow_assign(g, n);
-        return;
-    }
     if (n->op == OP_PRE_INC || n->op == OP_PRE_DEC ||
         n->op == OP_POST_INC || n->op == OP_POST_DEC) {
         i64_gen_bf_incdec(g, n);
@@ -622,14 +616,6 @@ void i64_gen_assign(CgGen *g, Node *n)
 {
     if (cg_bf_lvalue(n->lhs)) {
         i64_gen_bf_assign(g, n);
-        return;
-    }
-    if ((n->op == OP_DIV_ASSIGN || n->op == OP_MOD_ASSIGN) &&
-        n->cast_ty && cc_bitint_wide(n->cast_ty) &&
-        n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
-        /* ISO C23 6.5.16.2: the common type is the wide _BitInt, so the
-         * divisor must not be truncated to 64 bits before the division. */
-        cg_bi_gen_narrow_assign(g, n);
         return;
     }
     if (n->op == OP_ASSIGN) {
