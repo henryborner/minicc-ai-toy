@@ -2164,6 +2164,35 @@ static void cg_gen_bf_divmod_ref(CgGen *g, Node *n)
         cg_gen_i32_divmod_lv(g, n, &ref);
 }
 
+/* Phase 3: 32-bit bit-field simple/non-div compound assignments through
+ * CgLvRef.  FP/complex/64-bit/shift/first-divmod cases keep their paths. */
+static void cg_gen_bf_binop_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+    Type *lt = n->lhs->type;
+
+    cg_lv_ref_init(g, &ref, n);
+    if (!ref.addr_off)
+        return;
+    if (n->op == OP_ASSIGN) {
+        cg_gen_expr(g, n->rhs);
+        cg_convert_to(g, lt, n->rhs ? n->rhs->type : NULL);
+        cg_lv_store_int(g, &ref, lt);
+        return;
+    }
+    {
+        Type *ct = n->cast_ty ? n->cast_ty : lt;
+        cg_lv_load_int(g, &ref, ct);
+        emit_push_eax(g);
+        cg_gen_expr(g, n->rhs);
+        cg_convert_to(g, ct, n->rhs ? n->rhs->type : NULL);
+        emit_pop_ecx(g);
+        cg_emit_binop(g, compound_base_op(n->op), ct, 0, 0, 0, 0, 0);
+        cg_convert_to(g, lt, ct);
+        cg_lv_store_int(g, &ref, lt);
+    }
+}
+
 /* Phase 3: plain 32-bit scalar simple/compound assignments through CgLvRef.
  * The divmod, shift, pointer, FP, i64, wide and complex cases keep their
  * dedicated paths until later slices. */
@@ -2254,6 +2283,16 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
             n->cast_ty && !cc_bitint_wide(n->cast_ty) &&
             !cg_fp_type(n->cast_ty) && !cg_cx_type(n->cast_ty)) {
             cg_gen_bf_divmod_ref(g, n);
+            return;
+        }
+        if (n->op != OP_SHL_ASSIGN && n->op != OP_SHR_ASSIGN &&
+            rt && !cg_i64_type(rt) && !cc_bitint_wide(rt) &&
+            !cg_fp_type(rt) && !cg_cx_type(rt) &&
+            (n->op == OP_ASSIGN ||
+             (n->cast_ty && !cg_i64_type(n->cast_ty) &&
+              !cc_bitint_wide(n->cast_ty) && !cg_fp_type(n->cast_ty) &&
+              !cg_cx_type(n->cast_ty)))) {
+            cg_gen_bf_binop_ref(g, n);
             return;
         }
         if (cg_i64_type(lt)) {
