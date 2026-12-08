@@ -85,7 +85,7 @@ CgSymLoc *cg_find_sym(CgOutput *out, Sym *sym);
 int cg_generate(CcState *cc, CgOutput *out);
 
 /* Assemble the rt_blob, user sections and UMP1 header and write the file.
- * `allow_large` relaxes the 944 KiB Ring-3 UMP1 window limit for host-only
+ * `allow_large` relaxes the 3.5 MiB Ring-3 UMP1 window limit for host-only
  * verification builds (e.g. the full 250k-line SQLite amalgamation); normal
  * MiniOS executables keep the strict limit. */
 int cg_emit_ump1(CcState *cc, CgOutput *out, const char *path,

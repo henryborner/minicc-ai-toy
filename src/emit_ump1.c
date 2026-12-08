@@ -12,7 +12,7 @@
 #include <string.h>
 
 #define UMP1_BASE       0x00400000u
-#define UMP1_MAX_TOTAL  0x000EC000u
+#define UMP1_MAX_TOTAL  0x00380000u
 
 static int align_up16(int v)
 {
@@ -236,7 +236,7 @@ int cg_emit_ump1(CcState *cc, CgOutput *out, const char *path, int allow_large)
         (unsigned long)UMP1_MAX_TOTAL) {
         char msg[224];
         snprintf(msg, sizeof(msg),
-                 "image plus bss exceeds the 944 KiB code window "
+                 "image plus bss exceeds the 3.5 MiB code window "
                  "(text=%d rodata=%d data=%d bss=%d image=%u total=%lu)",
                  out->text.len, out->rodata.len, out->data.len,
                  (int)bss_size, image_size,
