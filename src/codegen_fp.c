@@ -1183,17 +1183,25 @@ static void cx_eq_eax(CgGen *g, int offA, int offB, int elem)
 
 /* Real part of `lhs / (re + i*im)`, with `lhs` on the stack as a double and
  * the complex RHS address in EAX.  Leaves the double result on ST(0). */
-static void cx_real_div_on_st(CgGen *g)
+static void cx_real_div_on_st(CgGen *g, Type *rhs_ty)
 {
-    emit8(g, 0xDD); emit8(g, 0x00);                 /* fld qword [eax] (re) */
-    emit8(g, 0xD8); emit8(g, 0xC8);                 /* fmul st0, st0 (re^2) */
-    emit8(g, 0xDD); emit8(g, 0x40); emit8(g, 0x08); /* fld qword [eax+8] (im) */
-    emit8(g, 0xD8); emit8(g, 0xC8);                 /* fmul st0, st0 (im^2) */
-    emit8(g, 0xDE); emit8(g, 0xC1);                 /* faddp st1, st0 (den) */
+    int is_f32 = rhs_ty && rhs_ty->kind == TY_CFLOAT;
+
+    emit8(g, is_f32 ? 0xD9 : 0xDD);
+    emit8(g, 0x00);                 /* fld dword/qword [eax] (re) */
+    emit8(g, 0xD8); emit8(g, 0xC8); /* fmul st0, st0 (re^2) */
+    if (is_f32) {
+        emit8(g, 0xD9); emit8(g, 0x40); emit8(g, 0x04); /* fld dword [eax+4] */
+    } else {
+        emit8(g, 0xDD); emit8(g, 0x40); emit8(g, 0x08); /* fld qword [eax+8] */
+    }
+    emit8(g, 0xD8); emit8(g, 0xC8); /* fmul st0, st0 (im^2) */
+    emit8(g, 0xDE); emit8(g, 0xC1); /* faddp st1, st0 (den) */
     emit8(g, 0xDD); emit8(g, 0x04); emit8(g, 0x24); /* fld qword [esp] (lhs) */
-    emit8(g, 0xDD); emit8(g, 0x00);                 /* fld qword [eax] (re) */
-    emit8(g, 0xDE); emit8(g, 0xC9);                 /* fmulp st1, st0 (lhs*re) */
-    emit8(g, 0xDE); emit8(g, 0xF1);                 /* fdivrp st1, st0 */
+    emit8(g, is_f32 ? 0xD9 : 0xDD);
+    emit8(g, 0x00);                 /* fld dword/qword [eax] (re) */
+    emit8(g, 0xDE); emit8(g, 0xC9); /* fmulp st1, st0 (lhs*re) */
+    emit8(g, 0xDE); emit8(g, 0xF1); /* fdivrp st1, st0 */
 }
 
 /* Materialize a real expression on ST(0) in `target`'s real type. */
@@ -1655,7 +1663,7 @@ void cg_cx_gen_assign(CgGen *g, Node *n)
             if (n->op == OP_DIV_ASSIGN) {
                 /* Full complex division; keep only the real part. */
                 cg_gen_expr(g, n->rhs);
-                cx_real_div_on_st(g);
+                cx_real_div_on_st(g, n->rhs ? n->rhs->type : NULL);
             } else {
                 cg_cx_to_scalar(g, n->rhs, lt);
                 switch (n->op) {
@@ -1692,7 +1700,7 @@ void cg_cx_gen_assign(CgGen *g, Node *n)
             if (n->op == OP_DIV_ASSIGN) {
                 /* Full complex division; keep only the real part. */
                 cg_gen_expr(g, n->rhs);
-                cx_real_div_on_st(g);
+                cx_real_div_on_st(g, n->rhs ? n->rhs->type : NULL);
             } else {
                 cg_cx_to_scalar(g, n->rhs, g->cc->ty_double);
                 switch (n->op) {
@@ -1778,7 +1786,7 @@ void cg_cx_gen_bi_assign(CgGen *g, Node *n)
     emit8(g, 0xDD); emit8(g, 0x1C); emit8(g, 0x24); /* fstp qword [esp] */
     if (n->op == OP_DIV_ASSIGN) {
         cg_gen_expr(g, n->rhs);
-        cx_real_div_on_st(g);
+        cx_real_div_on_st(g, n->rhs ? n->rhs->type : NULL);
     } else {
         cg_cx_to_scalar(g, n->rhs, g->cc->ty_double);
         switch (n->op) {
@@ -1804,6 +1812,7 @@ void cg_cx_gen_bf_assign(CgGen *g, Node *n)
         cg_gen_addr(g, n->lhs);
         emit_push_eax(g);
         cg_cx_to_scalar(g, n->rhs, lt);
+        cg_bf_extend_value(g, m);
         emit8(g, 0x59);             /* pop ecx (unit address) */
         cg_bf_store_unit(g, m);
         return;
@@ -1822,7 +1831,7 @@ void cg_cx_gen_bf_assign(CgGen *g, Node *n)
     fp_fstp_qword_esp(g, 0);
     if (n->op == OP_DIV_ASSIGN) {
         cg_gen_expr(g, n->rhs);
-        cx_real_div_on_st(g);
+        cx_real_div_on_st(g, n->rhs ? n->rhs->type : NULL);
     } else {
         cg_cx_to_scalar(g, n->rhs, g->cc->ty_double);
         switch (n->op) {
@@ -1837,6 +1846,7 @@ void cg_cx_gen_bf_assign(CgGen *g, Node *n)
     fp_add_esp(g, 8);
     cg_fp_convert(g, lt, g->cc->ty_double);
     cg_bitint_norm(g, lt);
+    cg_bf_extend_value(g, m);
     emit8(g, 0x8B);
     emit8(g, 0x0C);
     emit8(g, 0x24);                 /* mov ecx, [esp] (unit address) */

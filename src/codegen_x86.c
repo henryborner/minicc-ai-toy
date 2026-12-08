@@ -2662,6 +2662,20 @@ void cg_bf_store_unit(CgGen *g, Member *m)
     }
 }
 
+void cg_bf_extend_value(CgGen *g, Member *m)
+{
+    if (!m || cg_bf_unit_size(m) <= 4)
+        return;
+    if (cg_i64_type(m->type))
+        return;                 /* already EDX:EAX */
+    if (cg_bf_signed(m))
+        emit_cdq(g);
+    else {
+        emit8(g, 0x31);
+        emit8(g, 0xD2);         /* xor edx, edx */
+    }
+}
+
 void cg_gen_bf_load(CgGen *g, Node *n)
 {
     cg_gen_addr(g, n);
@@ -2684,6 +2698,7 @@ static void cg_gen_bf_fp_assign32(CgGen *g, Node *n, Member *m)
             emit_push_eax(g);
         cg_gen_expr(g, n->rhs);
         cg_fp_convert(g, m->type, n->rhs->type);
+        cg_bf_extend_value(g, m);
         if (n->assign_off)
             emit_mov_ecx_ebp_disp(g, n->assign_off);
         else
@@ -2727,6 +2742,7 @@ static void cg_gen_bf_fp_assign32(CgGen *g, Node *n, Member *m)
         }
         emit8(g, 0x83); emit8(g, 0xC4); emit8(g, 0x08); /* add esp, 8 */
         cg_fp_convert(g, m->type, ft);
+        cg_bf_extend_value(g, m);
         emit8(g, 0x8B);
         emit8(g, 0x0C);
         emit8(g, 0x24);                 /* mov ecx, [esp] (unit address) */
@@ -2762,14 +2778,7 @@ static void cg_gen_bf_assign32(CgGen *g, Node *n)
             cg_gen_expr(g, n->rhs);
             cg_convert_to(g, m->type, n->rhs ? n->rhs->type : NULL);
         }
-        if (cg_bf_unit_size(m) > 4) {
-            if (cg_bf_signed(m))
-                emit_cdq(g);
-            else {
-                emit8(g, 0x31);
-                emit8(g, 0xD2);     /* xor edx, edx */
-            }
-        }
+        cg_bf_extend_value(g, m);
         if (n->assign_off)
             emit_mov_ecx_ebp_disp(g, n->assign_off);
         else
@@ -2799,14 +2808,7 @@ static void cg_gen_bf_assign32(CgGen *g, Node *n)
             cg_gen_expr(g, n->rhs);
         emit_pop_ecx(g);             /* old -> ECX */
         cg_emit_binop(g, bop, m->type, 0, 1, 0, 0, 0);
-        if (cg_bf_unit_size(m) > 4) {
-            if (cg_bf_signed(m))
-                emit_cdq(g);
-            else {
-                emit8(g, 0x31);
-                emit8(g, 0xD2);
-            }
-        }
+        cg_bf_extend_value(g, m);
         emit_pop_ecx(g);             /* address -> ECX */
         cg_bf_store_unit(g, m);
     }

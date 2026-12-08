@@ -148,6 +148,10 @@ int cg_bf_lvalue(Node *n);
 void cg_gen_bf_load(CgGen *g, Node *n);
 void cg_bf_read_unit(CgGen *g, Member *m);
 void cg_bf_store_unit(CgGen *g, Member *m);
+/* Sign/zero-extend EAX into EDX for a packed bit-field whose storage unit is
+ * wider than 32 bits (5..8 bytes).  No-op for 1..4-byte units and for i64
+ * member types, which already produce EDX:EAX. */
+void cg_bf_extend_value(CgGen *g, Member *m);
 
 /* x87 floating-point (float / double / long double) interface, M6e.
  * Value invariant: every TY_FLOAT/TY_DOUBLE expression leaves exactly one
