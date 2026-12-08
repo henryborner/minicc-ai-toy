@@ -2180,14 +2180,21 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
         return;
     }
     if (cg_bf_lvalue(n->lhs)) {
-        if (cg_i64_type(lt))
+        if (cg_i64_type(lt)) {
             i64_gen_bf_assign(g, n);
-        else
+            /* Old path went through cg_i64_gen_expr, whose public wrapper
+             * normalizes _BitInt(33..64) results after the assignment. */
+            cg_bitint_norm(g, lt);
+        } else {
             cg_gen_bf_assign32(g, n);
+        }
         return;
     }
     if (cg_i64_type(lt)) {
         i64_gen_assign(g, n);
+        /* Preserve the cg_i64_gen_expr post-normalization for assignment
+         * expressions: int64 s = (bi40 = ...); */
+        cg_bitint_norm(g, lt);
         return;
     }
     if (cg_fp_type(lt)) {
