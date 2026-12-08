@@ -1644,7 +1644,10 @@ void cg_cx_gen_assign(CgGen *g, Node *n)
             emit_push_eax(g);
             cg_cx_to_scalar(g, n->rhs, lt);
             emit8(g, 0x59);         /* pop ecx (destination) */
-            cg_store_ecx(g, lt);
+            if (cg_fp_type(lt))
+                fp_store_keep_ecx(g, lt); /* assignment result stays in ST0 */
+            else
+                cg_store_ecx(g, lt);
             return;
         }
         /* Compound assignment to a real/integer object with a complex RHS

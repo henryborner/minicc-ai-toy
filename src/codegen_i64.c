@@ -924,5 +924,9 @@ static void i64_gen_expr_raw(CgGen *g, Node *n)
 void cg_i64_gen_expr(CgGen *g, Node *n)
 {
     i64_gen_expr_raw(g, n);
-    cg_bitint_norm(g, n ? n->type : NULL);
+    /* ND_ASSIGN is normalized by cg_gen_assign_unified after the legacy
+     * i64/bitfield assign; normalizing here again would double-normalize
+     * nested _BitInt(33..64) assignment expressions. */
+    if (!n || n->kind != ND_ASSIGN)
+        cg_bitint_norm(g, n ? n->type : NULL);
 }
