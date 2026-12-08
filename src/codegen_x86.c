@@ -2250,6 +2250,47 @@ static void cg_gen_scalar_ref(CgGen *g, Node *n)
         cg_gen_i32_binop_lv(g, n, &ref);
 }
 
+/* Phase 4: FP LHS simple/compound assignments through CgLvRef. */
+static void cg_gen_fp_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+    Type *lt = n->lhs->type;
+
+    cg_lv_ref_init(g, &ref, n);
+    if (!ref.addr_off)
+        return;
+    if (n->op == OP_ASSIGN) {
+        cg_gen_expr(g, n->rhs);
+        cg_fp_convert(g, lt, n->rhs ? n->rhs->type : NULL);
+        cg_lv_store_fp(g, &ref, lt);
+        return;
+    }
+    {
+        Type *ct = n->cast_ty ? n->cast_ty : lt;
+        int is_f32 = (ct->kind == TY_FLOAT);
+        cg_lv_load_fp(g, &ref, ct);
+        emit8(g, 0x83);
+        emit8(g, 0xEC);
+        emit8(g, 8);                    /* sub esp, 8 */
+        emit8(g, is_f32 ? 0xD9 : 0xDD);
+        emit8(g, 0x1C);
+        emit8(g, 0x24);                 /* fstp dword/qword [esp] */
+        cg_gen_expr(g, n->rhs);
+        cg_fp_convert(g, ct, n->rhs ? n->rhs->type : NULL);
+        emit8(g, is_f32 ? 0xD8 : 0xDC);
+        if (n->op == OP_ADD_ASSIGN)      emit8(g, 0x04);
+        else if (n->op == OP_SUB_ASSIGN) emit8(g, 0x2C);
+        else if (n->op == OP_MUL_ASSIGN) emit8(g, 0x0C);
+        else                             emit8(g, 0x3C); /* fdivr [esp] */
+        emit8(g, 0x24);
+        emit8(g, 0x83);
+        emit8(g, 0xC4);
+        emit8(g, 8);                    /* add esp, 8 */
+        cg_fp_convert(g, lt, ct);
+        cg_lv_store_fp(g, &ref, lt);
+    }
+}
+
 /* Phase 1 assignment facade.  This is the single non-atomic ND_ASSIGN entry;
  * it routes to the existing implementations without changing their behavior.
  * The routing order mirrors the old cg_gen_expr hijack order:
@@ -2357,6 +2398,11 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
         return;
     }
     if (cg_fp_type(lt)) {
+        if (rt && !cc_bitint_wide(rt) && !cg_cx_type(rt) &&
+            !type_is_aggregate(rt)) {
+            cg_gen_fp_ref(g, n);
+            return;
+        }
         cg_fp_gen_assign(g, n);
         return;
     }
@@ -2984,6 +3030,22 @@ void cg_lv_store_int(CgGen *g, const CgLvRef *ref, Type *from)
         emit_pop_eax(g);
     }
     cg_store_ecx(g, from);
+}
+
+void cg_lv_load_fp(CgGen *g, const CgLvRef *ref, Type *as)
+{
+    cg_lv_addr(g, ref);
+    cg_fp_load_eax(g, ref->lv.type);
+    if (as)
+        cg_fp_convert(g, as, ref->lv.type);
+}
+
+void cg_lv_store_fp(CgGen *g, const CgLvRef *ref, Type *from)
+{
+    cg_fp_convert(g, ref->lv.type, from);
+    cg_lv_addr(g, ref);
+    emit_mov_ecx_eax(g);
+    cg_fp_store_keep_ecx(g, ref->lv.type);
 }
 
 void cg_gen_bf_load(CgGen *g, Node *n)

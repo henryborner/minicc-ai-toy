@@ -121,6 +121,8 @@ void cg_lv_ref_init(CgGen *g, CgLvRef *ref, Node *assign);
 void cg_lv_addr(CgGen *g, const CgLvRef *ref);
 void cg_lv_load_int(CgGen *g, const CgLvRef *ref, Type *as);
 void cg_lv_store_int(CgGen *g, const CgLvRef *ref, Type *from);
+void cg_lv_load_fp(CgGen *g, const CgLvRef *ref, Type *as);
+void cg_lv_store_fp(CgGen *g, const CgLvRef *ref, Type *from);
 
 /* Address-in-EAX variants used by the lvalue helpers (never evaluate a Node
  * for the destination). */
