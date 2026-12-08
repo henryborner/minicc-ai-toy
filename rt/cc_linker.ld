@@ -21,6 +21,9 @@ SECTIONS
     .rodata : ALIGN(16) {
         *(.rodata)
         *(.rodata.*)
+        __init_array_start = .;
+        KEEP(*(.init_array*))
+        __init_array_end = .;
     }
 
     .data : ALIGN(16) {

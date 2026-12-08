@@ -2,7 +2,7 @@
  * 100% original MIT code.
  *
  * Layout: the kernel maps a private, page-aligned user heap starting at
- * 0x900000 (HEAP_VIRT_BASE) and exposes SYS_BRK (20) to grow it.  Blocks are
+ * 0x1A00000 (HEAP_VIRT_BASE) and exposes SYS_BRK (20) to grow it.  Blocks are
  * kept in one address-ordered singly linked list.  The low bit of the size
  * word marks a free block; sizes are always multiples of eight.
  */
@@ -12,11 +12,10 @@
 
 #include "rt_syscall.h"
 
-#define RT_HEAP_BASE  0x00900000u
-/* The kernel maps the first 1 MiB of the heap at task start and grows it on
- * demand through SYS_BRK.  Quake-class engines need 8-16 MiB, so allow up to
- * 64 MiB of virtual arena while staying well below the 1 GiB user limit. */
-#define RT_HEAP_LIMIT 0x04000000u
+#define RT_HEAP_BASE  0x01A00000u
+/* 128 MiB window: enough for Xash3D/CS 1.6's 64-96 MiB runtime heap.  The
+ * kernel maps the first 1 MiB at task start and grows on demand via SYS_BRK. */
+#define RT_HEAP_LIMIT 0x09A00000u
 #define RT_HDR_SIZE   8u
 #define RT_MIN_BLOCK  (RT_HDR_SIZE + 8u)
 /* M12c: batch small growth requests into 64 KiB SYS_BRK calls. */

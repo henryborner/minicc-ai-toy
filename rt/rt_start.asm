@@ -51,12 +51,12 @@ _start:
         fldcw   [rt_fpu_cw]
 
         ; The kernel pushes argc at [esp] and argv at [esp+4] below the user
-        ; stack top.  The stack now lives at 0x800000..0x900000 (HEAP_VIRT_BASE
-        ; starts at 0x900000); anything at or above the heap is not a task
+        ; stack top.  The stack lives at 0x1900000..0x1940000 and the heap
+        ; starts at 0x1A00000; anything at or above the heap is not a task
         ; stack, so fall back to an empty argv there.
         xor     eax, eax
         mov     edx, rt_empty_argv
-        cmp     esp, 0x00900000
+        cmp     esp, 0x01A00000
         jae     .no_args
         mov     eax, [esp]
         lea     edx, [esp + 4]
