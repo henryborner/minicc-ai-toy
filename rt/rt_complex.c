@@ -354,9 +354,11 @@ void impl_ctanh(double ar, double ai, double *out)
         }
         return;
     }
-    /* Use sinh^2(x) + cos^2(y) instead of cosh(2x) + cos(2y): the latter
-     * cancels two values near 1/-1 and loses all precision for tiny x near a
-     * pole (|cos(y)| << 1). */
+    /* tanh(x+iy) = (sinh(2x) + i sin(2y)) / (cosh(2x) + cos(2y))
+     *            = (sinh x cosh x + i sin y cos y) / (sinh^2 x + cos^2 y).
+     * The factor 2 cancels.  The second denominator is a sum of two squares
+     * (no cancellation); the first subtracts values near 1 and -1, losing all
+     * precision for tiny x near a pole (|cos(y)| << 1). */
     {
         double sh = sinh(ar);
         double ch = cosh(ar);
