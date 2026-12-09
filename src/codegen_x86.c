@@ -3184,7 +3184,7 @@ static void cg_store_local_expr(CgGen *g, Sym *s, int off, Type *t,
     if (cc_bitint_wide(t)) {
         cg_emit_local_addr(g, s, off);
         emit_push_eax(g);
-        cg_bi_eval_to_ptr(g, expr, t);
+        cg_bi_eval_to_ptr(g, expr, t, 0);
         emit8(g, 0x83);
         emit8(g, 0xC4);
         emit8(g, 0x04);             /* add esp, 4 */
@@ -3193,7 +3193,7 @@ static void cg_store_local_expr(CgGen *g, Sym *s, int off, Type *t,
     if (cg_cx_type(t)) {
         cg_emit_local_addr(g, s, off);
         emit_push_eax(g);
-        cg_cx_eval_to_ptr(g, expr, t);
+        cg_cx_eval_to_ptr(g, expr, t, 0);
         emit8(g, 0x83);
         emit8(g, 0xC4);
         emit8(g, 0x04);
@@ -4199,7 +4199,7 @@ static void cg_gen_stmt(CgGen *g, Node *n)
             if (rt && cc_bitint_wide(rt)) {
                 emit_mov_eax_arg0(g);
                 emit_push_eax(g);
-                cg_bi_eval_to_ptr(g, n->lhs, rt);
+                cg_bi_eval_to_ptr(g, n->lhs, rt, 0);
                 emit8(g, 0x83);
                 emit8(g, 0xC4);
                 emit8(g, 0x04);                 /* add esp, 4 */
@@ -4211,7 +4211,7 @@ static void cg_gen_stmt(CgGen *g, Node *n)
                 if (cg_cx_type(rt)) {
                     emit_mov_eax_arg0(g);
                     emit_push_eax(g);
-                    cg_cx_eval_to_ptr(g, n->lhs, rt);
+                    cg_cx_eval_to_ptr(g, n->lhs, rt, 0);
                     emit8(g, 0x83);
                     emit8(g, 0xC4);
                     emit8(g, 0x04);             /* add esp, 4 */

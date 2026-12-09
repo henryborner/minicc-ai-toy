@@ -1203,9 +1203,33 @@ void cg_cx_eval_to(CgGen *g, Node *n, Type *target, int off)
     cx_fstp_ebp(g, off + elem, elem);
 }
 
-/* Convert `n` into `target` through the destination pointer at [ESP].
- * Leaves the destination pointer in EAX (the caller pops it). */
-void cg_cx_eval_to_ptr(CgGen *g, Node *n, Type *target)
+/* Destination pointer for cg_cx_eval_to_ptr.  With a parser-allocated frame
+ * slot (dst_off != 0) the pointer lives in [ebp+dst_off]; otherwise it is the
+ * caller-pushed stack slot at [esp+depth].  Frame slots survive
+ * setjmp/longjmp; pushed slots do not. */
+static void cx_dst_ecx(CgGen *g, int dst_off, int depth)
+{
+    if (dst_off)
+        cx_mov_ecx_ebp(g, dst_off);
+    else
+        cx_mov_ecx_esp(g, depth);
+}
+
+static void cx_dst_eax(CgGen *g, int dst_off)
+{
+    if (dst_off) {
+        cx_mov_eax_ebp(g, dst_off);
+    } else {
+        emit8(g, 0x8B);
+        emit8(g, 0x04);
+        emit8(g, 0x24);             /* mov eax, [esp] */
+    }
+}
+
+/* Convert `n` into `target` through the destination pointer in [ebp+dst_off]
+ * (frame mode) or at [esp] (stack mode).  Leaves the destination pointer in
+ * EAX (the stack-mode caller pops it). */
+void cg_cx_eval_to_ptr(CgGen *g, Node *n, Type *target, int dst_off)
 {
     Type *from;
     int elem;
@@ -1217,18 +1241,14 @@ void cg_cx_eval_to_ptr(CgGen *g, Node *n, Type *target)
     size = target->size;
 
     if (!n) {
-        emit8(g, 0x8B);
-        emit8(g, 0x0C);
-        emit8(g, 0x24);         /* mov ecx, [esp] */
+        cx_dst_ecx(g, dst_off, 0);
         emit_xor_eax_eax(g);
         {
             int i;
             for (i = 0; i < size; i += 4)
                 cx_mov_ecx_edx(g, i);
         }
-        emit8(g, 0x8B);
-        emit8(g, 0x04);
-        emit8(g, 0x24);         /* mov eax, [esp] */
+        cx_dst_eax(g, dst_off);
         return;
     }
 
@@ -1237,20 +1257,16 @@ void cg_cx_eval_to_ptr(CgGen *g, Node *n, Type *target)
         int src_elem = cx_elem_size(from);
         if (from->kind == target->kind) {
             cg_gen_expr(g, n);  /* EAX = source */
-            emit8(g, 0x8B);
-            emit8(g, 0x0C);
-            emit8(g, 0x24);     /* mov ecx, [esp] (destination) */
+            cx_dst_ecx(g, dst_off, 0);
             cx_copy_eax_ecx(g, size);
-            emit8(g, 0x8B);
-            emit8(g, 0x04);
-            emit8(g, 0x24);
+            cx_dst_eax(g, dst_off);
             return;
         }
         cg_gen_expr(g, n);
         emit_push_eax(g);       /* [esp]=source, [esp+4]=destination */
         cx_fld_eax(g, 0, src_elem);
         cx_fld_eax(g, src_elem, src_elem);
-        cx_mov_ecx_esp(g, 4);
+        cx_dst_ecx(g, dst_off, 4);
         if (elem == 4) {
             if (src_elem == 8)
                 fp_round_float(g);
@@ -1265,22 +1281,16 @@ void cg_cx_eval_to_ptr(CgGen *g, Node *n, Type *target)
         emit8(g, 0x83);
         emit8(g, 0xC4);
         emit8(g, 0x04);         /* add esp, 4 (drop saved source) */
-        emit8(g, 0x8B);
-        emit8(g, 0x04);
-        emit8(g, 0x24);         /* mov eax, [esp] */
+        cx_dst_eax(g, dst_off);
         return;
     }
 
     cx_real_on_st(g, n, target);
-    emit8(g, 0x8B);
-    emit8(g, 0x0C);
-    emit8(g, 0x24);             /* mov ecx, [esp] */
+    cx_dst_ecx(g, dst_off, 0);
     cx_fstp_ecx(g, 0, elem);
     fp_fldz(g);
     cx_fstp_ecx(g, elem, elem);
-    emit8(g, 0x8B);
-    emit8(g, 0x04);
-    emit8(g, 0x24);
+    cx_dst_eax(g, dst_off);
 }
 
 /* Complex -> real/integer scalar: the real component, converted. */
@@ -1567,9 +1577,17 @@ void cg_cx_gen_assign(CgGen *g, Node *n)
         /* Real/integer destination: complex -> real conversion. */
         if (n->op == OP_ASSIGN || !n->assign_off) {
             cg_gen_addr(g, n->lhs);
-            emit_push_eax(g);
-            cg_cx_to_scalar(g, n->rhs, lt);
-            emit8(g, 0x59);         /* pop ecx (destination) */
+            if (n->op == OP_ASSIGN && n->assign_off) {
+                /* Frame slot: the destination must survive a longjmp that
+                 * returns into a setjmp() evaluated by the RHS. */
+                emit_mov_ebp_disp_eax(g, n->assign_off);
+                cg_cx_to_scalar(g, n->rhs, lt);
+                cx_mov_ecx_ebp(g, n->assign_off);
+            } else {
+                emit_push_eax(g);
+                cg_cx_to_scalar(g, n->rhs, lt);
+                emit8(g, 0x59);         /* pop ecx (destination) */
+            }
             if (cg_fp_type(lt))
                 fp_store_keep_ecx(g, lt); /* assignment result stays in ST0 */
             else
@@ -1654,9 +1672,16 @@ void cg_cx_gen_assign(CgGen *g, Node *n)
 
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
-        emit_push_eax(g);       /* destination */
-        cg_cx_eval_to_ptr(g, n->rhs, lt);
-        emit8(g, 0x58);         /* pop eax (destination) */
+        if (n->assign_off) {
+            /* Frame slot: a pushed destination would be stale after a longjmp
+             * returns into a setjmp() evaluated by the RHS. */
+            emit_mov_ebp_disp_eax(g, n->assign_off);
+            cg_cx_eval_to_ptr(g, n->rhs, lt, n->assign_off);
+        } else {
+            emit_push_eax(g);   /* destination */
+            cg_cx_eval_to_ptr(g, n->rhs, lt, 0);
+            emit8(g, 0x58);     /* pop eax (destination) */
+        }
         return;
     }
 
@@ -1697,11 +1722,18 @@ void cg_cx_gen_bi_assign(CgGen *g, Node *n)
 
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
-        emit_push_eax(g);
-        cg_bi_eval_to_ptr(g, n->rhs, lt);
-        emit8(g, 0x83);
-        emit8(g, 0xC4);
-        emit8(g, 0x04);             /* add esp, 4 (destination) */
+        if (n->assign_off) {
+            /* Frame slot: a pushed destination would be stale after a longjmp
+             * returns into a setjmp() evaluated by the RHS. */
+            emit_mov_ebp_disp_eax(g, n->assign_off);
+            cg_bi_eval_to_ptr(g, n->rhs, lt, n->assign_off);
+        } else {
+            emit_push_eax(g);
+            cg_bi_eval_to_ptr(g, n->rhs, lt, 0);
+            emit8(g, 0x83);
+            emit8(g, 0xC4);
+            emit8(g, 0x04);         /* add esp, 4 (destination) */
+        }
         return;
     }
 

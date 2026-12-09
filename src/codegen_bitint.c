@@ -301,9 +301,51 @@ void cg_bi_store_fp_to_ptr(CgGen *g, Type *target)
     emit8(g, 0x24);                     /* mov eax, [esp] (destination) */
 }
 
-/* Store `n` converted to `target` through the destination pointer on the
- * stack.  Leaves the destination address in EAX. */
-void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
+/* Destination pointer for cg_bi_eval_to_ptr.  With a parser-allocated frame
+ * slot (dst_off != 0) the pointer lives in [ebp+dst_off]; otherwise it sits in
+ * the stack slot pushed by the caller.  Frame slots survive setjmp/longjmp,
+ * pushed stack slots do not, so assignments that can outlive a longjmp must
+ * use dst_off. */
+static void bi_ptr_ecx(CgGen *g, int dst_off)
+{
+    if (dst_off) {
+        emit8(g, 0x8B);
+        emit8(g, 0x8D);
+        emit32(g, (unsigned int)dst_off);   /* mov ecx, [ebp+dst_off] */
+    } else {
+        emit8(g, 0x8B);
+        emit8(g, 0x0C);
+        emit8(g, 0x24);                     /* mov ecx, [esp] */
+    }
+}
+
+static void bi_ptr_eax(CgGen *g, int dst_off)
+{
+    if (dst_off) {
+        emit_mov_eax_ebp_disp(g, dst_off);
+    } else {
+        emit8(g, 0x8B);
+        emit8(g, 0x04);
+        emit8(g, 0x24);                     /* mov eax, [esp] */
+    }
+}
+
+/* Push the destination pointer as a runtime-call argument.  In stack mode it
+ * sits `depth` bytes above ESP once the argument words have been pushed. */
+static void bi_ptr_push(CgGen *g, int dst_off, int depth)
+{
+    if (dst_off) {
+        emit_mov_eax_ebp_disp(g, dst_off);
+        emit_push_eax(g);
+    } else {
+        b_push_esp(g, depth);
+    }
+}
+
+/* Store `n` converted to `target` through the destination pointer in
+ * [ebp+dst_off] (frame mode) or at [esp] (stack mode).  Leaves the destination
+ * address in EAX. */
+void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target, int dst_off)
 {
     if (!target)
         return;
@@ -311,13 +353,9 @@ void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
     if (target->kind == TY_BITINT && target->bitint_width > 64) {
         if (n && n->type && bi_same_type(n->type, target)) {
             cg_bi_gen_expr(g, n);       /* source address in EAX */
-            emit8(g, 0x8B);
-            emit8(g, 0x0C);
-            emit8(g, 0x24);             /* mov ecx, [esp] (destination) */
+            bi_ptr_ecx(g, dst_off);
             b_copy_words(g, bi_words(target));
-            emit8(g, 0x8B);
-            emit8(g, 0x04);
-            emit8(g, 0x24);             /* mov eax, [esp] */
+            bi_ptr_eax(g, dst_off);
             return;
         }
         if (n && n->type && cc_bitint_wide(n->type)) {
@@ -328,12 +366,10 @@ void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
             emit_push_eax(g);
             b_push_imm(g, target->is_unsigned ? 1 : 0);
             b_push_imm(g, target->bitint_width);
-            b_push_esp(g, 20);
+            bi_ptr_push(g, dst_off, 20);
             b_call_rt(g, "__bi_from_bi", n);
             b_add_esp(g, 24);
-            emit8(g, 0x8B);
-            emit8(g, 0x04);
-            emit8(g, 0x24);             /* mov eax, [esp] */
+            bi_ptr_eax(g, dst_off);
             return;
         }
         if (n && n->type && (cg_fp_type(n->type) || cg_cx_type(n->type))) {
@@ -356,12 +392,10 @@ void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
             emit8(g, 0x24);             /* fstp qword [esp] -> lo, hi */
             b_push_imm(g, target->is_unsigned ? 1 : 0);
             b_push_imm(g, target->bitint_width);
-            b_push_esp(g, 16);          /* d = saved destination ptr */
+            bi_ptr_push(g, dst_off, 16);        /* d = saved destination ptr */
             b_call_rt(g, "__bi_from_f64", n);
             b_add_esp(g, 20);
-            emit8(g, 0x8B);
-            emit8(g, 0x04);
-            emit8(g, 0x24);             /* mov eax, [esp] */
+            bi_ptr_eax(g, dst_off);
             return;
         }
         /* Narrow source: materialize it in EDX:EAX first. */
@@ -373,12 +407,10 @@ void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
         emit8(g, 0x50);                 /* push eax (low) */
         b_push_imm(g, target->is_unsigned ? 1 : 0);
         b_push_imm(g, target->bitint_width);
-        b_push_esp(g, 20);
+        bi_ptr_push(g, dst_off, 20);
         b_call_rt(g, "__bi_from_i64", n);
         b_add_esp(g, 24);
-        emit8(g, 0x8B);
-        emit8(g, 0x04);
-        emit8(g, 0x24);                 /* mov eax, [esp] */
+        bi_ptr_eax(g, dst_off);
         return;
     }
 
@@ -389,13 +421,9 @@ void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
             cg_gen_expr(g, n);
             cg_convert_to(g, target, n ? n->type : NULL);
         }
-        emit8(g, 0x8B);
-        emit8(g, 0x0C);
-        emit8(g, 0x24);                 /* mov ecx, [esp] */
+        bi_ptr_ecx(g, dst_off);
         cg_store_ecx(g, target);
-        emit8(g, 0x8B);
-        emit8(g, 0x04);
-        emit8(g, 0x24);
+        bi_ptr_eax(g, dst_off);
         return;
     }
 
@@ -405,13 +433,9 @@ void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target)
         cg_gen_expr(g, n);
         cg_convert_to(g, target, n ? n->type : NULL);
     }
-    emit8(g, 0x8B);
-    emit8(g, 0x0C);
-    emit8(g, 0x24);                     /* mov ecx, [esp] */
+    bi_ptr_ecx(g, dst_off);
     cg_store_ecx(g, target);
-    emit8(g, 0x8B);
-    emit8(g, 0x04);
-    emit8(g, 0x24);                     /* mov eax, [esp] */
+    bi_ptr_eax(g, dst_off);
 }
 
 void cg_bi_gen_cast(CgGen *g, Node *n)
@@ -432,7 +456,7 @@ void cg_bi_gen_cast(CgGen *g, Node *n)
             return;
         }
         b_push_frame(g, n->bi_off);
-        cg_bi_eval_to_ptr(g, n->lhs, t);
+        cg_bi_eval_to_ptr(g, n->lhs, t, 0);
         b_add_esp(g, 4);
         return;
     }
@@ -453,7 +477,7 @@ void cg_bi_push_arg(CgGen *g, Node *arg, Type *ty)
     emit8(g, 0x89);
     emit8(g, 0xE0);                     /* mov eax, esp */
     emit_push_eax(g);
-    cg_bi_eval_to_ptr(g, arg, ty);
+    cg_bi_eval_to_ptr(g, arg, ty, 0);
     b_add_esp(g, 4);
 }
 
@@ -594,9 +618,16 @@ void bi_gen_assign(CgGen *g, Node *n)
 
     if (n->op == OP_ASSIGN) {
         cg_gen_addr(g, n->lhs);
-        emit_push_eax(g);
-        cg_bi_eval_to_ptr(g, n->rhs, lt);
-        b_add_esp(g, 4);
+        if (n->assign_off) {
+            /* Keep the destination in the EBP slot: a pushed address would be
+             * stale after a longjmp returns to a setjmp() inside the RHS. */
+            emit_mov_ebp_disp_eax(g, n->assign_off);
+            cg_bi_eval_to_ptr(g, n->rhs, lt, n->assign_off);
+        } else {
+            emit_push_eax(g);
+            cg_bi_eval_to_ptr(g, n->rhs, lt, 0);
+            b_add_esp(g, 4);
+        }
         return;
     }
 
@@ -688,7 +719,7 @@ void bi_gen_assign(CgGen *g, Node *n)
 
     /* Convert the right operand into bi_tmp1. */
     b_push_frame(g, n->bi_tmp1);
-    cg_bi_eval_to_ptr(g, n->rhs, lt);
+    cg_bi_eval_to_ptr(g, n->rhs, lt, 0);
     b_add_esp(g, 4);
     cg_gen_addr(g, n->lhs);             /* EAX = lhs address (once) */
     bi_save_dst(g, n);
@@ -805,7 +836,7 @@ void cg_gen_wide_divmod_ref(CgGen *g, Node *n)
     /* tmp2 = (wide common type)rhs */
     emit_lea_eax_ebp(g, n->bi_tmp2);
     emit_push_eax(g);
-    cg_bi_eval_to_ptr(g, n->rhs, ct);
+    cg_bi_eval_to_ptr(g, n->rhs, ct, 0);
     b_add_esp(g, 4);
 
     b_push_imm(g, ct->is_unsigned ? 1 : 0);
@@ -884,7 +915,7 @@ static void bi_gen_bin(CgGen *g, Node *n)
 
     if (n->op == OP_SHL || n->op == OP_SHR) {
         b_push_frame(g, n->bi_tmp1);
-        cg_bi_eval_to_ptr(g, n->lhs, t);
+        cg_bi_eval_to_ptr(g, n->lhs, t, 0);
         b_add_esp(g, 4);
         cg_gen_expr(g, n->rhs);
         if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
@@ -905,10 +936,10 @@ static void bi_gen_bin(CgGen *g, Node *n)
     }
 
     b_push_frame(g, n->bi_tmp1);
-    cg_bi_eval_to_ptr(g, n->lhs, t);
+    cg_bi_eval_to_ptr(g, n->lhs, t, 0);
     b_add_esp(g, 4);
     b_push_frame(g, n->bi_tmp2);
-    cg_bi_eval_to_ptr(g, n->rhs, t);
+    cg_bi_eval_to_ptr(g, n->rhs, t, 0);
     b_add_esp(g, 4);
 
     if (n->op == OP_DIV || n->op == OP_MOD) {
@@ -1020,7 +1051,7 @@ void cg_bi_gen_expr(CgGen *g, Node *n)
             return;
         }
         b_push_frame(g, n->bi_tmp1);
-        cg_bi_eval_to_ptr(g, n->lhs, t);
+        cg_bi_eval_to_ptr(g, n->lhs, t, 0);
         b_add_esp(g, 4);
         b_push_imm(g, t->is_unsigned ? 1 : 0);
         b_push_imm(g, t->bitint_width);
@@ -1049,12 +1080,12 @@ void cg_bi_gen_expr(CgGen *g, Node *n)
         cg_test_truth(g, n->cond ? n->cond->type : NULL);
         emit_jcc_label(g, 0x4, else_lab);
         b_push_frame(g, n->bi_off);
-        cg_bi_eval_to_ptr(g, n->then, n->type);
+        cg_bi_eval_to_ptr(g, n->then, n->type, 0);
         b_add_esp(g, 4);
         emit_jmp_label(g, end_lab);
         cg_place_label(g, else_lab);
         b_push_frame(g, n->bi_off);
-        cg_bi_eval_to_ptr(g, n->els, n->type);
+        cg_bi_eval_to_ptr(g, n->els, n->type, 0);
         b_add_esp(g, 4);
         cg_place_label(g, end_lab);
         emit_lea_eax_ebp(g, n->bi_off);

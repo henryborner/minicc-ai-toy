@@ -215,7 +215,7 @@ int cg_cx_type(Type *t);
 void cg_cx_gen_expr(CgGen *g, Node *n);
 void cg_cx_test_truth(CgGen *g, Type *t);
 void cg_cx_eval_to(CgGen *g, Node *n, Type *target, int off);
-void cg_cx_eval_to_ptr(CgGen *g, Node *n, Type *target);
+void cg_cx_eval_to_ptr(CgGen *g, Node *n, Type *target, int dst_off);
 void cg_cx_to_scalar(CgGen *g, Node *n, Type *target);
 void cg_cx_gen_assign(CgGen *g, Node *n);
 /* Complex RHS assigned/compound-assigned to a bit-field lvalue. */
@@ -241,9 +241,10 @@ void cg_bi_gen_expr(CgGen *g, Node *n);
 void cg_bi_gen_compare(CgGen *g, Node *n);
 void cg_bi_test_truth(CgGen *g, Type *t);
 void cg_bi_gen_cast(CgGen *g, Node *n);
-/* Convert `n` to `target` and store it through the destination pointer that
- * must be on top of the stack ([esp]); leaves the destination in EAX. */
-void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target);
+/* Convert `n` to `target` and store it through the destination pointer in
+ * [ebp+dst_off] (dst_off != 0) or on top of the stack ([esp]); leaves the
+ * destination address in EAX.  Frame mode survives setjmp/longjmp. */
+void cg_bi_eval_to_ptr(CgGen *g, Node *n, Type *target, int dst_off);
 /* Convert a wide `n` to a narrow scalar target, leaving the value in
  * EAX (and EDX for a 64-bit target). */
 void cg_bi_to_scalar(CgGen *g, Node *n, Type *target);
