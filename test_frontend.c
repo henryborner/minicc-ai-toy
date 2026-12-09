@@ -3632,6 +3632,22 @@ static int buf_has(const Buf *b, const unsigned char *pat, int n)
     return 0;
 }
 
+static int buf_has_alu_mem_zero(const Buf *b, unsigned char modrm)
+{
+    int i;
+    if (!b || !b->data || b->len < 4)
+        return 0;
+    /* `83 /r ib` with mod=01, rm=101 (ebp+disp8) and a zero immediate: the
+     * folded RMW form `op DWORD PTR [ebp+off], 0`.  `modrm` selects the ALU
+     * operation (0x45 = add, 0x75 = xor, ...). */
+    for (i = 0; i + 4 <= b->len; i++) {
+        if ((unsigned char)b->data[i] == 0x83 && (unsigned char)b->data[i + 1] == modrm &&
+            (unsigned char)b->data[i + 3] == 0x00)
+            return 1;
+    }
+    return 0;
+}
+
 static void test_m17b_inline_asm(void)
 {
     CcState *cc = make_cc();
@@ -3991,6 +4007,32 @@ static void test_m18_addc_byte_load(void)
           "M18 addc byte load uses EAX base");
     check(ok && !buf_has(&out.text, p_ecx, 3),
           "M18 addc byte load no longer uses ECX base");
+    cg_output_free(&out);
+    cc_free(cc);
+}
+
+/* XF-ASSIGN-004: a volatile compound assignment must still touch memory at
+ * -O1, even when the folded immediate is zero.  A value-only canary cannot
+ * see this: `v += 0` folded away leaves the value unchanged. */
+static void test_xf004_volatile_rmw(void)
+{
+    CcState *cc = make_cc();
+    CgOutput out;
+    int ok;
+
+    printf("[test] XF-ASSIGN-004 volatile RMW at -O1\n");
+    check(parse_ok(cc, "xf004_rmw.c",
+                   "void f(void) { volatile int v = 5; v += 0; v ^= 0; }\n"),
+          "XF004 source parses");
+    check(cc_error_count(cc) == 0, "XF004 source has no diagnostics");
+    cg_output_init(&out, cc);
+    out.opt_level = 1;
+    ok = cg_generate(cc, &out) == 0 && cc_error_count(cc) == 0;
+    check(ok, "XF004 -O1 code-generates");
+    check(ok && buf_has_alu_mem_zero(&out.text, 0x45),
+          "XF004 -O1 emits `add [ebp+off], 0` for v += 0");
+    check(ok && buf_has_alu_mem_zero(&out.text, 0x75),
+          "XF004 -O1 emits `xor [ebp+off], 0` for v ^= 0");
     cg_output_free(&out);
     cc_free(cc);
 }
@@ -8561,6 +8603,7 @@ int main(int argc, char **argv)
     test_m19_asm();
     test_m18_opt();
     test_m18_addc_byte_load();
+    test_xf004_volatile_rmw();
     test_c11_generic();
     test_c11_utf_literals();
     test_c23_lex_keywords();
