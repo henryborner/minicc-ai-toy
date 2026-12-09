@@ -1866,6 +1866,14 @@ static Type *parse_struct_union(Parser *p, int is_union)
                               "_Alignas cannot be applied to a bit-field");
                     if (!mty || !cc_is_integer(mty))
                         perrf(p, mt, "bit-field has non-integer type");
+                    else if (cc_bitint_wide(mty))
+                        /* XF-ASSIGN-001: the bit-field contract is built on
+                         * 32/64-bit storage units, so a _BitInt wider than 64
+                         * bits would be copied as a whole object and silently
+                         * ignore bit_offset/bit_width.  Reject it instead of
+                         * generating wrong code. */
+                        perrf(p, mt, "bit-field of _BitInt wider than 64 bits "
+                                     "is not supported");
                     we = parse_assignment(p);
                     if (!we || !cc_eval_const(p->cc, we, &wv, &wuns)) {
                         perrf(p, wt, "bit-field width is not a constant "
