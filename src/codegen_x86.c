@@ -1943,8 +1943,9 @@ static void cg_gen_assign(CgGen *g, Node *n)
     Type *lt = n->lhs ? n->lhs->type : NULL;
 
     /* Complex, wide _BitInt and bit-field assignments are routed by
-     * cg_gen_assign_unified before this residual scalar/pointer/aggregate
-     * helper is reached. */
+     * cg_gen_assign_unified before this residual scalar/aggregate helper is
+     * reached; pointer compound assignment has its own core
+     * (cg_gen_pointer_ref). */
     if (n->op == OP_ASSIGN) {
         if (type_is_aggregate(lt)) {
             cg_struct_assign(g, n);
@@ -1986,19 +1987,14 @@ static void cg_gen_assign(CgGen *g, Node *n)
 
     {
         Op bop = compound_base_op(n->op);
-        int scale = 1;
-        int scale_off = 0;
-        int ptr_lhs = type_is_pointerish(lt);
 
         if (cg_direct_rmw(g, n, 1))
             return;
 
-        if (ptr_lhs && lt && lt->base && lt->base->size > 0)
-            scale = lt->base->size;
-        if (ptr_lhs && lt && lt->base && lt->base->is_vla)
-            scale_off = lt->base->vla_size_off;
-
-        if (!ptr_lhs && n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
+        /* Pointer +=/-= live in cg_gen_pointer_ref; this block only covers the
+         * scalar residual (e.g. a wide RHS narrowed into a 32-bit lvalue) and
+         * the simple-store / aggregate cases above. */
+        if (n->rhs && n->rhs->type && cg_fp_type(n->rhs->type)) {
             /* Integer LHS with floating-point RHS: compute in the RHS float or
              * double type and convert back to LHS integer type (ISO C 6.5.16.2). */
             int is_f32 = (n->rhs->type->kind == TY_FLOAT);
@@ -2046,7 +2042,7 @@ static void cg_gen_assign(CgGen *g, Node *n)
         else
             cg_gen_expr(g, n->rhs);  /* rhs in EAX */
         emit_pop_ecx(g);             /* old in ECX */
-        cg_emit_binop(g, bop, lt, 0, scale, scale_off, ptr_lhs, 0);
+        cg_emit_binop(g, bop, lt, 0, 1, 0, 0, 0);
         cg_convert_to(g, lt, lt);
         emit_pop_edx(g);             /* address */
         emit_mov_ecx_edx(g);
@@ -2281,6 +2277,45 @@ static void cg_gen_fp_ref(CgGen *g, Node *n)
     }
 }
 
+/* v3 Phase C: pointer compound assignment core.  The lvalue address is
+ * evaluated exactly once through CgLvRef; the element stride comes from the
+ * pointee size, or from the runtime size slot of a VLA pointee.  `void *`,
+ * function and incomplete pointees degrade to stride 1 (never 0).  Simple
+ * `=` keeps the generic store path; `*=`/`/=` are rejected by the parser. */
+static void cg_gen_pointer_ref(CgGen *g, Node *n)
+{
+    CgLvRef ref;
+    Type *lt = n->lhs->type;
+    Type *base = lt->base;
+    int scale = (base && base->size > 0) ? base->size : 1;
+    int scale_off = (base && base->is_vla) ? base->vla_size_off : 0;
+    Op bop = (n->op == OP_SUB_ASSIGN) ? OP_SUB : OP_ADD;
+
+    /* Preserve the -O1 direct-local + pure/folded RHS instruction shapes. */
+    if (cg_direct_rmw(g, n, 1))
+        return;
+
+    cg_lv_ref_init(g, &ref, n);
+    if (!ref.addr_off)
+        return;
+
+    cg_lv_load_int(g, &ref, lt);         /* old pointer value in EAX */
+    emit_push_eax(g);
+    if (n->rhs && n->rhs->type && cc_bitint_wide(n->rhs->type)) {
+        cg_bi_to_scalar(g, n->rhs, lt);
+    } else if (n->rhs && n->rhs->type && cg_i64_type(n->rhs->type)) {
+        cg_i64_eval_any(g, n->rhs);      /* low 32 bits in EAX */
+    } else {
+        cg_gen_expr(g, n->rhs);
+        /* The parser stores the pointer type in n->cast_ty, which would be
+         * the wrong conversion target; convert against the RHS type instead. */
+        cg_convert_to(g, lt, n->rhs ? n->rhs->type : NULL);
+    }
+    emit_pop_ecx(g);                     /* old pointer in ECX */
+    cg_emit_binop(g, bop, lt, 0, scale, scale_off, 1, 0);
+    cg_lv_store_int(g, &ref, lt);
+}
+
 /* Phase 1 assignment facade.  This is the single non-atomic ND_ASSIGN entry;
  * it routes to the existing implementations without changing their behavior.
  * The routing order mirrors the old cg_gen_expr hijack order:
@@ -2389,6 +2424,11 @@ void cg_gen_assign_unified(CgGen *g, Node *n)
     }
     if (cg_fp_type(lt)) {
         cg_gen_fp_ref(g, n);
+        return;
+    }
+    if (lt->kind == TY_PTR &&
+        (n->op == OP_ADD_ASSIGN || n->op == OP_SUB_ASSIGN)) {
+        cg_gen_pointer_ref(g, n);
         return;
     }
     if (!type_is_pointerish(lt) && !type_is_aggregate(lt) &&
