@@ -18,7 +18,11 @@ extern "C" {
 #include <stddef.h>
 
 #ifndef NULL
+#ifdef __cplusplus
+#define NULL 0 /* C++: void* does not convert to T* implicitly */
+#else
 #define NULL ((void *)0)
+#endif
 #endif
 
 /* C11 7.28 / C23 <uchar.h>: UTF-8, UTF-16 and UTF-32 character types. */

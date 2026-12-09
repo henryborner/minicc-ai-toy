@@ -28,7 +28,11 @@ typedef __minicc_nullptr_t nullptr_t;
 #endif
 
 #ifndef NULL
+#ifdef __cplusplus
+#define NULL 0 /* C++: void* does not convert to T* implicitly */
+#else
 #define NULL ((void *)0)
+#endif
 #endif
 
 #define offsetof(type, member) __builtin_offsetof(type, member)

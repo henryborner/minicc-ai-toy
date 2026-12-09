@@ -16,7 +16,11 @@ extern "C" {
 #define __STDC_VERSION_MATH_H__ 202311L
 
 #ifndef NULL
+#ifdef __cplusplus
+#define NULL 0 /* C++: void* does not convert to T* implicitly */
+#else
 #define NULL ((void *)0)
+#endif
 #endif
 
 typedef float float_t;
