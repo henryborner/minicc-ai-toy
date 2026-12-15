@@ -385,7 +385,8 @@ class CloudFuzzer:
             try:
                 out = run_quiet(
                     [self.clang, "-m32", "-O2", "-w", "-msse2",
-                     "-mfpmath=sse", "-c", str(src), "-o", str(obj)],
+                     "-mfpmath=sse", "-mstackrealign", "-c", str(src),
+                     "-o", str(obj)],
                     timeout=60)
             except (OSError, subprocess.SubprocessError) as exc:
                 return "Failed to compile %s: %r" % (src.name, exc)
@@ -408,7 +409,7 @@ class CloudFuzzer:
         try:
             pout = run_quiet(
                 [self.clang, "-m32", "-O2", "-w", "-msse2", "-mfpmath=sse",
-                 "-c", str(pred_src), "-o", str(pred_obj)],
+                 "-mstackrealign", "-c", str(pred_src), "-o", str(pred_obj)],
                 timeout=60)
         except (OSError, subprocess.SubprocessError) as exc:
             return "Failed to compile rt_math_pred.c: %r" % (exc,)
