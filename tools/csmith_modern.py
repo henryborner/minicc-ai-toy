@@ -420,7 +420,14 @@ def _convert_expr(expr: str, src: Ty, dst: Ty) -> str:
             return "(%s)((%s >= %.1f && %s <= %.1f) ? (%s) : 0)" % (
                 dst.spelling, real_e, lo, real_e, hi, expr)
         return "(%s)mc_clamp_d(%s, %.1f, %.1f)" % (dst.spelling, real_e, lo, hi)
-    # Anything -> float/double/complex/int: direct C conversion is UB-free!
+    # Real source -> float / float complex: an out-of-range integer or double
+    # conversion is UB, and wide _BitInt values exceed FLT_MAX easily.  Clamp
+    # in double (exact enough for every _BitInt(<=256), and within its range)
+    # before narrowing to float.  Complex -> complex stays a direct conversion.
+    if dst.kind in ("float", "cfloat") and not src.is_complex:
+        return ("(%s)mc_clamp_d((double)(%s), -3.4028234663852886e38, "
+                "3.4028234663852886e38)" % (dst.spelling, expr))
+    # Anything else -> float/double/complex/int: direct C conversion.
     return "(%s)(%s)" % (dst.spelling, expr)
 
 
