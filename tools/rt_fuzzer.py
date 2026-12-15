@@ -42,11 +42,11 @@ struct minios_rtc {
     uint16_t year; uint8_t month, day, hour, minute, second, wday, _pad;
 };
 
-static uint32_t rt_shim_brk_cur = 0x00510000u;
+static uint32_t rt_shim_brk_cur = 0x01A10000u;
 
 static inline uint32_t sys_brk(uint32_t req) {
-    const uint32_t base = 0x00500000u;
-    const uint32_t end = 0x00900000u; /* 4 MiB mapped by rt_driver at RT_HEAP_BASE */
+    const uint32_t base = 0x01A00000u; /* must match rt_malloc.c RT_HEAP_BASE */
+    const uint32_t end = 0x05A00000u; /* 4 MiB mapped by rt_driver at RT_HEAP_BASE */
     if (req == 0)
         return rt_shim_brk_cur;
     if (req < base || req > end)
@@ -1232,9 +1232,9 @@ int main(int argc, char **argv) {
 #ifdef MAP_FIXED_NOREPLACE
         mflags |= MAP_FIXED_NOREPLACE;
 #endif
-        void *hmap = mmap((void *)0x00500000u, 4u * 1024u * 1024u,
+        void *hmap = mmap((void *)0x01A00000u, 4u * 1024u * 1024u,
                           PROT_READ | PROT_WRITE, mflags, -1, 0);
-        if (hmap == (void *)0x00500000u) {
+        if (hmap == (void *)0x01A00000u) {
             if (test_malloc_one(hf, "full", iters) != 0) return 1;
             memset(hmap, 0, 4u * 1024u * 1024u);
             if (test_malloc_one(hs, "slim", iters) != 0) return 1;

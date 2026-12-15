@@ -657,8 +657,8 @@ class CloudFuzzer:
             self.stats[family]["tested"] += 1
 
         ref_bin = scratch / ("ref_%s_%d" % (family.replace("-", "_"), seed))
-        ref_cmd = [oracle_gcc, "-m32", *std_flags, "-O0", "-w", *inc_flags,
-                   "-fsanitize=undefined", "-fno-sanitize=alignment",
+        ref_cmd = [oracle_gcc, "-m32", *std_flags, "-O0", "-Werror=return-type",
+                   *inc_flags, "-fsanitize=undefined", "-fno-sanitize=alignment",
                    "-fno-sanitize-recover=all",
                    str(src), "-lm", "-o", str(ref_bin)]
         try:
@@ -690,7 +690,7 @@ class CloudFuzzer:
         link_gcc = self.gcc or oracle_gcc
         std_str = (" ".join(std_flags) + " ") if std_flags else ""
         inc_str = (" ".join(inc_flags) + " ") if inc_flags else ""
-        rt_hint = ("rt_bitint.o rt_complex.o " if rt_objs else "")
+        rt_hint = ("rt_bitint.o rt_complex.o rt_math_pred.o " if rt_objs else "")
 
         for opt in ("-O0", "-O1"):
             mode_token = self._mode_token_for(family, opt)
@@ -706,7 +706,7 @@ class CloudFuzzer:
                 % (active_cc, opt, inc_str),
                 "  %s -m32 -no-pie -w bug.o %s-lm -o bug && ./bug"
                 % (link_gcc, rt_hint),
-                "  %s -m32 %s-O0 -w %s-fsanitize=undefined "
+                "  %s -m32 %s-O0 -Werror=return-type %s-fsanitize=undefined "
                 "-fno-sanitize-recover=all bug.c -lm -o ref && ./ref"
                 % (oracle_gcc, std_str, inc_str),
                 "",
@@ -1459,7 +1459,7 @@ CLASS=
 RC=0
 
 if [ "$FAMILY" != "asm" ]; then
-    "$ORACLE" -m32 $STD -O0 -w $INC -fsanitize=undefined \\
+    "$ORACLE" -m32 $STD -O0 -Werror=return-type $INC -fsanitize=undefined \\
         -fno-sanitize=alignment -fno-sanitize-recover=all "$SRC" -lm -o "$TMP/ref" \\
         >"$TMP/ref.log" 2>&1 || exit 1
     timeout 2 "$TMP/ref" >"$TMP/ref.out" 2>/dev/null || exit 1
